@@ -1,0 +1,438 @@
+"""Interactive component properties editor and live simulation readout panel."""
+
+from collections.abc import Callable
+import tkinter as tk
+
+import customtkinter as ctk
+
+from circuit_sim.engine import ComponentReading, format_engineering
+from circuit_sim.models import (
+    Capacitor,
+    Component,
+    DCVoltageSource,
+    Diode,
+    Ground,
+    Inductor,
+    LED,
+    Resistor,
+    Switch,
+)
+
+RESISTANCE_UNITS: list[tuple[str, float]] = [
+    ("Ω", 1.0),
+    ("kΩ", 1e3),
+    ("MΩ", 1e6),
+]
+CAPACITANCE_UNITS: list[tuple[str, float]] = [
+    ("nF", 1e-9),
+    ("µF", 1e-6),
+    ("mF", 1e-3),
+    ("F", 1.0),
+]
+INDUCTANCE_UNITS: list[tuple[str, float]] = [
+    ("µH", 1e-6),
+    ("mH", 1e-3),
+    ("H", 1.0),
+]
+
+
+def _choose_unit(value: float, units: list[tuple[str, float]]) -> tuple[float, str]:
+    """Select the cleanest engineering unit for displaying a value in an entry box."""
+    abs_val = abs(value)
+    for label, scale in reversed(units):
+        if abs_val >= scale:
+            return (value / scale, label)
+    first_label, first_scale = units[0]
+    return (value / first_scale, first_label)
+
+
+class PropertiesPanel(ctk.CTkFrame):
+    """Right-sidebar card for editing the selected component and viewing live readings."""
+
+    def __init__(
+        self,
+        master: ctk.CTkBaseClass,
+        on_property_changed: Callable[[Component], None],
+    ) -> None:
+        super().__init__(master, corner_radius=8, fg_color="#1e293b")
+        self._on_property_changed = on_property_changed
+        self._component: Component | None = None
+        self._reading: ComponentReading | None = None
+
+        self._header_label = ctk.CTkLabel(
+            self,
+            text="Component Properties",
+            font=ctk.CTkFont(size=14, weight="bold"),
+        )
+        self._header_label.pack(anchor="w", padx=10, pady=(8, 4))
+
+        self._meta_label = ctk.CTkLabel(
+            self,
+            text="No component selected.\nClick a component on the canvas\nto edit its electrical values.",
+            font=ctk.CTkFont(size=12),
+            text_color="#94a3b8",
+            justify="left",
+            wraplength=220,
+        )
+        self._meta_label.pack(anchor="w", padx=10, pady=(0, 6))
+
+        # Container rebuilt dynamically for the selected component type.
+        self._editor_frame = ctk.CTkFrame(self, fg_color="transparent")
+        self._editor_frame.pack(fill="x", padx=10, pady=(0, 4))
+
+        self._error_label = ctk.CTkLabel(
+            self,
+            text="",
+            font=ctk.CTkFont(size=11),
+            text_color="#f87171",
+            justify="left",
+            wraplength=220,
+        )
+        self._error_label.pack(anchor="w", padx=10, pady=(0, 4))
+
+        self._reading_label = ctk.CTkLabel(
+            self,
+            text="",
+            font=ctk.CTkFont(family="monospace", size=11),
+            text_color="#38bdf8",
+            justify="left",
+            wraplength=220,
+        )
+        self._reading_label.pack(anchor="w", padx=10, pady=(0, 8))
+
+        # Active form widget references (populated per component type).
+        self._entries: dict[str, ctk.CTkEntry] = {}
+        self._menus: dict[str, ctk.CTkOptionMenu] = {}
+
+    def set_component(
+        self,
+        component: Component | None,
+        reading: ComponentReading | None = None,
+    ) -> None:
+        """Display and populate editable controls for the selected component."""
+        self._component = component
+        self._reading = reading
+        self._error_label.configure(text="")
+        self._clear_editor_widgets()
+
+        if component is None:
+            self._header_label.configure(text="Component Properties")
+            self._meta_label.configure(
+                text="No component selected.\nClick a component on the canvas\nto edit its electrical values."
+            )
+            self._reading_label.configure(text="")
+            return
+
+        self._header_label.configure(
+            text=f"{component.component_id} — {component.component_type}"
+        )
+        pins = ", ".join(
+            f"{name}→{term.node_id or 'open'}"
+            for name, term in component.terminals.items()
+        )
+        self._meta_label.configure(
+            text=f"Grid: ({component.grid_x}, {component.grid_y}) @ {component.rotation}°\nPins: {pins}"
+        )
+
+        self._build_fields_for(component)
+        self.update_reading(reading)
+
+    def update_reading(self, reading: ComponentReading | None) -> None:
+        """Refresh live simulation readouts without rebuilding input boxes."""
+        self._reading = reading
+        if self._component is None or reading is None:
+            self._reading_label.configure(text="")
+            return
+
+        v_str = format_engineering(reading.voltage_drop, "V")
+        i_str = format_engineering(reading.current, "A")
+        p_str = format_engineering(reading.power, "W")
+        self._reading_label.configure(
+            text=(
+                f"Live Readout:\n"
+                f"  V_drop : {v_str}\n"
+                f"  Current: {i_str}\n"
+                f"  Power  : {p_str}\n"
+                f"  State  : {reading.state}"
+            )
+        )
+
+    def _clear_editor_widgets(self) -> None:
+        for child in self._editor_frame.winfo_children():
+            child.destroy()
+        self._entries.clear()
+        self._menus.clear()
+
+    def _add_labeled_entry(
+        self,
+        key: str,
+        label_text: str,
+        initial_value: str,
+        unit_options: list[str] | None = None,
+        initial_unit: str | None = None,
+    ) -> None:
+        ctk.CTkLabel(
+            self._editor_frame,
+            text=label_text,
+            font=ctk.CTkFont(size=11),
+            text_color="#cbd5e1",
+        ).pack(anchor="w", pady=(4, 1))
+
+        row = ctk.CTkFrame(self._editor_frame, fg_color="transparent")
+        row.pack(fill="x", pady=(0, 2))
+
+        entry = ctk.CTkEntry(row, height=28)
+        entry.insert(0, initial_value)
+        entry.bind("<Return>", lambda _e: self._apply_changes())
+        entry.pack(side="left", fill="x", expand=True)
+        self._entries[key] = entry
+
+        if unit_options:
+            menu = ctk.CTkOptionMenu(
+                row,
+                values=unit_options,
+                width=68,
+                height=28,
+            )
+            menu.set(initial_unit or unit_options[0])
+            menu.pack(side="left", padx=(6, 0))
+            self._menus[f"{key}_unit"] = menu
+
+    def _add_option_menu(
+        self,
+        key: str,
+        label_text: str,
+        values: list[str],
+        initial_value: str,
+        command: Callable[[str], None] | None = None,
+    ) -> None:
+        ctk.CTkLabel(
+            self._editor_frame,
+            text=label_text,
+            font=ctk.CTkFont(size=11),
+            text_color="#cbd5e1",
+        ).pack(anchor="w", pady=(4, 1))
+
+        menu = ctk.CTkOptionMenu(
+            self._editor_frame,
+            values=values,
+            height=28,
+            command=command,
+        )
+        menu.set(initial_value)
+        menu.pack(fill="x", pady=(0, 2))
+        self._menus[key] = menu
+
+    def _build_fields_for(self, comp: Component) -> None:
+        if isinstance(comp, Ground):
+            ctk.CTkLabel(
+                self._editor_frame,
+                text="Fixed 0 V reference node.",
+                font=ctk.CTkFont(size=11),
+                text_color="#22c55e",
+            ).pack(anchor="w", pady=4)
+            return
+
+        if isinstance(comp, Switch):
+            btn_text = (
+                "Switch: CLOSED (Click to Open)"
+                if comp.is_closed
+                else "Switch: OPEN (Click to Close)"
+            )
+            btn_color = "#15803d" if comp.is_closed else "#334155"
+            ctk.CTkButton(
+                self._editor_frame,
+                text=btn_text,
+                height=34,
+                fg_color=btn_color,
+                hover_color="#166534" if comp.is_closed else "#475569",
+                command=self._toggle_switch,
+            ).pack(fill="x", pady=(6, 4))
+            ctk.CTkLabel(
+                self._editor_frame,
+                text="Tip: Double-click any switch on the\ncanvas in Select mode to toggle it.",
+                font=ctk.CTkFont(size=10),
+                text_color="#94a3b8",
+                justify="left",
+            ).pack(anchor="w", pady=(2, 2))
+            return
+
+        if isinstance(comp, Resistor):
+            val, unit = _choose_unit(comp.resistance, RESISTANCE_UNITS)
+            self._add_labeled_entry(
+                "resistance",
+                "Resistance",
+                f"{val:g}",
+                [u for u, _ in RESISTANCE_UNITS],
+                unit,
+            )
+        elif isinstance(comp, Capacitor):
+            val, unit = _choose_unit(comp.capacitance, CAPACITANCE_UNITS)
+            self._add_labeled_entry(
+                "capacitance",
+                "Capacitance (DC Open)",
+                f"{val:g}",
+                [u for u, _ in CAPACITANCE_UNITS],
+                unit,
+            )
+        elif isinstance(comp, Inductor):
+            val, unit = _choose_unit(comp.inductance, INDUCTANCE_UNITS)
+            self._add_labeled_entry(
+                "inductance",
+                "Inductance (DC Short)",
+                f"{val:g}",
+                [u for u, _ in INDUCTANCE_UNITS],
+                unit,
+            )
+        elif isinstance(comp, DCVoltageSource):
+            self._add_labeled_entry("voltage", "DC Voltage (V)", f"{comp.voltage:g}")
+            self._add_labeled_entry(
+                "internal_resistance",
+                "Internal Resistance (Ω)",
+                f"{comp.internal_resistance:g}",
+            )
+            self._add_option_menu(
+                "source_type",
+                "Source Type",
+                sorted(DCVoltageSource.VALID_SOURCE_TYPES),
+                comp.source_type,
+            )
+        elif isinstance(comp, LED):
+            self._add_option_menu(
+                "color",
+                "LED Color Preset",
+                sorted(LED.COLOR_PRESETS.keys()),
+                comp.color,
+                command=self._on_led_color_changed,
+            )
+            self._add_labeled_entry(
+                "forward_voltage",
+                "Forward Voltage Vf (V)",
+                f"{comp.forward_voltage:g}",
+            )
+            self._add_labeled_entry(
+                "max_current_ma",
+                "Max Safe Current (mA)",
+                f"{comp.max_current * 1000:g}",
+            )
+        elif isinstance(comp, Diode):
+            presets = sorted(Diode.DIODE_PRESETS.keys())
+            current_type = comp.diode_type if comp.diode_type in presets else "silicon"
+            self._add_option_menu(
+                "diode_type",
+                "Diode Preset",
+                presets,
+                current_type,
+                command=self._on_diode_preset_changed,
+            )
+            self._add_labeled_entry(
+                "forward_voltage",
+                "Forward Voltage Vf (V)",
+                f"{comp.forward_voltage:g}",
+            )
+
+        ctk.CTkButton(
+            self._editor_frame,
+            text="Apply Changes",
+            height=30,
+            fg_color="#2563eb",
+            hover_color="#1d4ed8",
+            command=self._apply_changes,
+        ).pack(fill="x", pady=(8, 2))
+
+    def _on_led_color_changed(self, selected_color: str) -> None:
+        if "forward_voltage" in self._entries:
+            vf = LED.COLOR_PRESETS.get(selected_color, 2.0)
+            entry = self._entries["forward_voltage"]
+            entry.delete(0, tk.END)
+            entry.insert(0, f"{vf:g}")
+
+    def _on_diode_preset_changed(self, selected_type: str) -> None:
+        if "forward_voltage" in self._entries:
+            vf = Diode.DIODE_PRESETS.get(selected_type, 0.7)
+            entry = self._entries["forward_voltage"]
+            entry.delete(0, tk.END)
+            entry.insert(0, f"{vf:g}")
+
+    def _toggle_switch(self) -> None:
+        if isinstance(self._component, Switch):
+            self._component.toggle()
+            self._on_property_changed(self._component)
+
+    def _parse_float(self, key: str, field_name: str) -> float:
+        raw = self._entries[key].get().strip()
+        try:
+            return float(raw)
+        except ValueError as exc:
+            raise ValueError(f"{field_name} must be a valid number.") from exc
+
+    def _apply_changes(self) -> None:
+        comp = self._component
+        if comp is None:
+            return
+
+        try:
+            if isinstance(comp, Resistor):
+                raw_val = self._parse_float("resistance", "Resistance")
+                unit_label = self._menus["resistance_unit"].get()
+                scale = dict(RESISTANCE_UNITS)[unit_label]
+                value = raw_val * scale
+                if value <= 0:
+                    raise ValueError("Resistance must be greater than 0 Ω.")
+                comp.resistance = value
+
+            elif isinstance(comp, Capacitor):
+                raw_val = self._parse_float("capacitance", "Capacitance")
+                unit_label = self._menus["capacitance_unit"].get()
+                scale = dict(CAPACITANCE_UNITS)[unit_label]
+                value = raw_val * scale
+                if value <= 0:
+                    raise ValueError("Capacitance must be greater than 0 F.")
+                comp.capacitance = value
+
+            elif isinstance(comp, Inductor):
+                raw_val = self._parse_float("inductance", "Inductance")
+                unit_label = self._menus["inductance_unit"].get()
+                scale = dict(INDUCTANCE_UNITS)[unit_label]
+                value = raw_val * scale
+                if value <= 0:
+                    raise ValueError("Inductance must be greater than 0 H.")
+                comp.inductance = value
+
+            elif isinstance(comp, DCVoltageSource):
+                voltage = self._parse_float("voltage", "Voltage")
+                r_int = self._parse_float("internal_resistance", "Internal resistance")
+                if r_int < 0:
+                    raise ValueError("Internal resistance cannot be negative.")
+                comp.voltage = voltage
+                comp.internal_resistance = r_int
+                comp.source_type = self._menus["source_type"].get()
+
+            elif isinstance(comp, LED):
+                vf = self._parse_float("forward_voltage", "Forward voltage")
+                max_ma = self._parse_float("max_current_ma", "Max safe current")
+                max_a = max_ma / 1000.0
+                if vf < 0:
+                    raise ValueError("Forward voltage cannot be negative.")
+                if max_a <= comp.min_current:
+                    raise ValueError(
+                        f"Max current must exceed {comp.min_current * 1000:g} mA."
+                    )
+                comp.color = self._menus["color"].get()
+                comp.diode_type = f"led_{comp.color}"
+                comp.forward_voltage = vf
+                comp.max_current = max_a
+
+            elif isinstance(comp, Diode):
+                vf = self._parse_float("forward_voltage", "Forward voltage")
+                if vf < 0:
+                    raise ValueError("Forward voltage cannot be negative.")
+                comp.diode_type = self._menus["diode_type"].get()
+                comp.forward_voltage = vf
+
+        except ValueError as exc:
+            self._error_label.configure(text=str(exc))
+            return
+
+        self._error_label.configure(text="")
+        self._on_property_changed(comp)

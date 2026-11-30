@@ -4,6 +4,7 @@ from collections.abc import Callable
 import math
 import tkinter as tk
 
+from circuit_sim.engine import SimulationResult, format_engineering
 from circuit_sim.gui.symbols import (
     GRID_SIZE,
     draw_component,
@@ -67,7 +68,7 @@ def _point_to_segment_distance(
 
 
 class CircuitCanvas(tk.Canvas):
-    """2D schematic workspace supporting place, select, wire, rotate, and delete."""
+    """2D schematic workspace supporting place, select, wire, delete, switches, and probes."""
 
     def __init__(
         self,
@@ -76,6 +77,8 @@ class CircuitCanvas(tk.Canvas):
         on_selection_change: Callable[[Component | None], None],
         on_circuit_change: Callable[[], None],
         on_status_message: Callable[[str], None],
+        on_switch_toggled: Callable[[Switch], None] | None = None,
+        on_probe_picked: Callable[[str, str], None] | None = None,
     ) -> None:
         super().__init__(
             master,
@@ -87,22 +90,36 @@ class CircuitCanvas(tk.Canvas):
         self._on_selection_change = on_selection_change
         self._on_circuit_change = on_circuit_change
         self._on_status_message = on_status_message
+        self._on_switch_toggled = on_switch_toggled
+        self._on_probe_picked = on_probe_picked
 
-        self.mode: str = "select"  # "select", "place", "wire", "delete"
+        # Modes: "select", "place", "wire", "delete", "probe_node", "probe_component"
+        self.mode: str = "select"
         self.place_component_key: str | None = None
+        self.probe_role: str | None = None
         self.selected_component_id: str | None = None
         self.wire_start_pin: tuple[str, str] | None = None
         self._mouse_pos: tuple[float, float] | None = None
 
+        self.sim_result: SimulationResult | None = None
+        self.probe_markers: dict[str, str] = {}
+
         self.bind("<Button-1>", self._on_left_click)
+        self.bind("<Double-Button-1>", self._on_double_click)
         self.bind("<Button-3>", self._on_right_click)
         self.bind("<Motion>", self._on_mouse_move)
         self.bind("<Configure>", lambda _e: self.redraw())
 
-    def set_mode(self, mode: str, comp_key: str | None = None) -> None:
+    def set_mode(
+        self,
+        mode: str,
+        comp_key: str | None = None,
+        probe_role: str | None = None,
+    ) -> None:
         """Switch canvas interaction mode and reset any half-drawn wire."""
         self.mode = mode
         self.place_component_key = comp_key if mode == "place" else None
+        self.probe_role = probe_role if mode in ("probe_node", "probe_component") else None
         self.wire_start_pin = None
 
         cursors = {
@@ -110,8 +127,20 @@ class CircuitCanvas(tk.Canvas):
             "place": "crosshair",
             "wire": "tcross",
             "delete": "X_cursor",
+            "probe_node": "target",
+            "probe_component": "target",
         }
         self.configure(cursor=cursors.get(mode, "arrow"))
+        self.redraw()
+
+    def set_simulation_result(self, result: SimulationResult | None) -> None:
+        """Attach or clear live simulation data used for schematic overlays."""
+        self.sim_result = result
+        self.redraw()
+
+    def set_probe_markers(self, markers: dict[str, str]) -> None:
+        """Update visual multimeter probe badges on the workspace."""
+        self.probe_markers = dict(markers)
         self.redraw()
 
     def get_selected_component(self) -> Component | None:
@@ -164,8 +193,26 @@ class CircuitCanvas(tk.Canvas):
             self._handle_wire_click(x, y)
         elif self.mode == "delete":
             self._handle_delete_click(x, y)
+        elif self.mode == "probe_node":
+            self._handle_probe_node_click(x, y)
+        elif self.mode == "probe_component":
+            self._handle_probe_component_click(x, y)
         else:
             self._handle_select_click(x, y)
+
+    def _on_double_click(self, event: tk.Event) -> None:
+        """Toggle a Switch immediately when double-clicked in Select mode."""
+        if self.mode != "select":
+            return
+        hit_comp = self._find_component_at(float(event.x), float(event.y))
+        if isinstance(hit_comp, Switch):
+            hit_comp.toggle()
+            self.selected_component_id = hit_comp.component_id
+            self.redraw()
+            if self._on_switch_toggled:
+                self._on_switch_toggled(hit_comp)
+            state_str = "CLOSED" if hit_comp.is_closed else "OPEN"
+            self._on_status_message(f"Toggled {hit_comp.component_id} -> {state_str}.")
 
     def _on_right_click(self, _event: tk.Event) -> None:
         self.cancel_active_action()
@@ -219,7 +266,9 @@ class CircuitCanvas(tk.Canvas):
                     "Click a destination terminal circle (or press Esc / Right-Click to cancel)."
                 )
             else:
-                self._on_status_message("Click directly on a component terminal circle to start a wire.")
+                self._on_status_message(
+                    "Click directly on a component terminal circle to start a wire."
+                )
             return
 
         if self.wire_start_pin is None:
@@ -273,6 +322,41 @@ class CircuitCanvas(tk.Canvas):
             return
 
         self._on_status_message("Click a component or wire to delete it.")
+
+    def _handle_probe_node_click(self, x: float, y: float) -> None:
+        node_id: str | None = None
+
+        pin = self._find_terminal_at(x, y, radius=18.0)
+        if pin is not None:
+            node_id = self.circuit.get_terminal(pin[0], pin[1]).node_id
+        else:
+            hit_wire = self._find_wire_at(x, y, tolerance=10.0)
+            if hit_wire is not None:
+                node_id = self.circuit.get_terminal(
+                    hit_wire.start_component_id, hit_wire.start_terminal
+                ).node_id
+
+        if node_id is None:
+            self._on_status_message(
+                "Click a connected terminal pin or wire to attach the multimeter probe."
+            )
+            return
+
+        role = self.probe_role or "red"
+        if self._on_probe_picked:
+            self._on_probe_picked(role, node_id)
+
+    def _handle_probe_component_click(self, x: float, y: float) -> None:
+        hit_comp = self._find_component_at(x, y)
+        if hit_comp is None or isinstance(hit_comp, Ground):
+            self._on_status_message(
+                "Click a non-ground component to measure its branch current."
+            )
+            return
+
+        role = self.probe_role or "ammeter"
+        if self._on_probe_picked:
+            self._on_probe_picked(role, hit_comp.component_id)
 
     # ------------------------------------------------------------------
     # Pure-Math Hit Testing
@@ -328,12 +412,23 @@ class CircuitCanvas(tk.Canvas):
                     return wire
         return None
 
+    def _get_node_anchor(self, node_id: str) -> tuple[float, float] | None:
+        """Return a representative pixel coordinate for drawing a badge on node_id."""
+        node = self.circuit.nodes.get(node_id)
+        if node is None or not node.terminals:
+            return None
+        term = node.terminals[0]
+        comp = self.circuit.components.get(term.component_id)
+        if comp is None:
+            return None
+        return get_terminal_pixel_positions(comp).get(term.name)
+
     # ------------------------------------------------------------------
     # Rendering
     # ------------------------------------------------------------------
 
     def redraw(self) -> None:
-        """Clear and redraw the grid, wires, live preview, and all components."""
+        """Clear and redraw grid, wires, components, simulation overlays, and probes."""
         self.delete("all")
         self._draw_grid()
         self._draw_wires()
@@ -346,6 +441,9 @@ class CircuitCanvas(tk.Canvas):
                 is_selected=(comp.component_id == self.selected_component_id),
                 active_pin=self.wire_start_pin,
             )
+
+        self._draw_simulation_overlays()
+        self._draw_probe_markers()
 
     def _draw_grid(self) -> None:
         width = max(self.winfo_width(), 900)
@@ -400,3 +498,103 @@ class CircuitCanvas(tk.Canvas):
             width=2,
             dash=(5, 4),
         )
+
+    def _draw_simulation_overlays(self) -> None:
+        if self.sim_result is None or not self.sim_result.converged:
+            return
+
+        # Draw compact voltage tags on non-ground electrical nodes.
+        for node_id, voltage in self.sim_result.node_voltages.items():
+            if node_id == "GND":
+                continue
+            anchor = self._get_node_anchor(node_id)
+            if anchor is None:
+                continue
+            px, py = anchor
+            tag_text = f"{node_id}: {format_engineering(voltage, 'V')}"
+            self.create_rectangle(
+                px - 2,
+                py - 22,
+                px + len(tag_text) * 6 + 6,
+                py - 8,
+                fill="#0f172a",
+                outline="#38bdf8",
+                width=1,
+            )
+            self.create_text(
+                px + 2,
+                py - 15,
+                text=tag_text,
+                fill="#7dd3fc",
+                font=("TkDefaultFont", 8, "bold"),
+                anchor="w",
+            )
+
+        # Highlight overcurrent alerts directly above affected LEDs.
+        for comp in self.circuit.components.values():
+            if isinstance(comp, LED) and comp.state == "OVERCURRENT":
+                cx = comp.grid_x * GRID_SIZE
+                cy = comp.grid_y * GRID_SIZE
+                self.create_text(
+                    cx,
+                    cy - 42,
+                    text="OVERCURRENT!",
+                    fill="#ef4444",
+                    font=("TkDefaultFont", 8, "bold"),
+                )
+
+    def _draw_probe_markers(self) -> None:
+        red_node = self.probe_markers.get("red_node")
+        if red_node:
+            anchor = self._get_node_anchor(red_node)
+            if anchor:
+                px, py = anchor
+                self.create_oval(
+                    px - 9, py - 9, px + 9, py + 9, outline="#ef4444", width=2
+                )
+                self.create_text(
+                    px - 14,
+                    py + 12,
+                    text="R+",
+                    fill="#f87171",
+                    font=("TkDefaultFont", 8, "bold"),
+                )
+
+        black_node = self.probe_markers.get("black_node")
+        if black_node:
+            anchor = self._get_node_anchor(black_node)
+            if anchor:
+                px, py = anchor
+                offset_x = 14 if black_node == red_node else -14
+                self.create_oval(
+                    px - 11, py - 11, px + 11, py + 11, outline="#e2e8f0", width=2
+                )
+                self.create_text(
+                    px + offset_x,
+                    py + 12,
+                    text="B-",
+                    fill="#e2e8f0",
+                    font=("TkDefaultFont", 8, "bold"),
+                )
+
+        ammeter_comp_id = self.probe_markers.get("component")
+        if ammeter_comp_id and ammeter_comp_id in self.circuit.components:
+            comp = self.circuit.components[ammeter_comp_id]
+            cx = comp.grid_x * GRID_SIZE
+            cy = comp.grid_y * GRID_SIZE
+            self.create_oval(
+                cx + 26,
+                cy - 34,
+                cx + 42,
+                cy - 18,
+                fill="#0284c7",
+                outline="#e0f2fe",
+                width=1,
+            )
+            self.create_text(
+                cx + 34,
+                cy - 26,
+                text="A",
+                fill="#ffffff",
+                font=("TkDefaultFont", 8, "bold"),
+            )
