@@ -1,5 +1,6 @@
-"""Circuit file I/O and educational demo presets."""
+"""Circuit file I/O, undo/redo history, and educational demo presets."""
 
+from circuit_sim.io.history import HistoryEntry, HistoryManager
 from circuit_sim.io.presets import DEMO_PRESETS, get_demo_circuit
 from circuit_sim.io.serializer import (
     SCHEMA_VERSION,
@@ -11,6 +12,8 @@ from circuit_sim.io.serializer import (
 
 __all__ = [
     "DEMO_PRESETS",
+    "HistoryEntry",
+    "HistoryManager",
     "SCHEMA_VERSION",
     "circuit_from_dict",
     "circuit_to_dict",

@@ -29,6 +29,7 @@ GRID_DOT_COLOR = "#273449"
 WIRE_COLOR = "#38bdf8"
 WIRE_GND_COLOR = "#22c55e"
 WIRE_PREVIEW_COLOR = "#f97316"
+DRAG_THRESHOLD_PX: float = 6.0
 
 
 def create_default_component(comp_key: str, grid_x: int, grid_y: int) -> Component:
@@ -68,14 +69,14 @@ def _point_to_segment_distance(
 
 
 class CircuitCanvas(tk.Canvas):
-    """2D schematic workspace supporting place, select, wire, delete, switches, and probes."""
+    """2D schematic workspace supporting place, select, move, wire, delete, switches, and probes."""
 
     def __init__(
         self,
         master: tk.Misc,
         circuit: Circuit,
         on_selection_change: Callable[[Component | None], None],
-        on_circuit_change: Callable[[], None],
+        on_circuit_change: Callable[[str], None],
         on_status_message: Callable[[str], None],
         on_switch_toggled: Callable[[Switch], None] | None = None,
         on_probe_picked: Callable[[str, str], None] | None = None,
@@ -101,10 +102,19 @@ class CircuitCanvas(tk.Canvas):
         self.wire_start_pin: tuple[str, str] | None = None
         self._mouse_pos: tuple[float, float] | None = None
 
+        # Component drag-move state (used only in Select mode).
+        self._drag_comp_id: str | None = None
+        self._drag_start_px: tuple[float, float] = (0.0, 0.0)
+        self._drag_origin_grid: tuple[int, int] = (0, 0)
+        self._is_dragging: bool = False
+        self._drag_blocked: bool = False
+
         self.sim_result: SimulationResult | None = None
         self.probe_markers: dict[str, str] = {}
 
         self.bind("<Button-1>", self._on_left_click)
+        self.bind("<B1-Motion>", self._on_left_drag)
+        self.bind("<ButtonRelease-1>", self._on_left_release)
         self.bind("<Double-Button-1>", self._on_double_click)
         self.bind("<Button-3>", self._on_right_click)
         self.bind("<Motion>", self._on_mouse_move)
@@ -116,7 +126,8 @@ class CircuitCanvas(tk.Canvas):
         comp_key: str | None = None,
         probe_role: str | None = None,
     ) -> None:
-        """Switch canvas interaction mode and reset any half-drawn wire."""
+        """Switch canvas interaction mode and cancel any in-progress drag or wire."""
+        self._revert_active_drag()
         self.mode = mode
         self.place_component_key = comp_key if mode == "place" else None
         self.probe_role = probe_role if mode in ("probe_node", "probe_component") else None
@@ -158,6 +169,7 @@ class CircuitCanvas(tk.Canvas):
         comp.rotate(90)
         self.redraw()
         self._on_selection_change(comp)
+        self._on_circuit_change(f"Rotate {comp.component_id}")
         self._on_status_message(f"Rotated {comp.component_id} to {comp.rotation}°.")
 
     def delete_selected(self) -> None:
@@ -170,15 +182,51 @@ class CircuitCanvas(tk.Canvas):
         self.selected_component_id = None
         self.redraw()
         self._on_selection_change(None)
-        self._on_circuit_change()
+        self._on_circuit_change(f"Delete {comp_id}")
         self._on_status_message(f"Deleted component {comp_id}.")
 
+    def has_active_action(self) -> bool:
+        """Return True if a wire draw or component drag is currently in progress."""
+        return self.wire_start_pin is not None or self._is_dragging
+
     def cancel_active_action(self) -> None:
-        """Cancel an in-progress wire connection."""
+        """Cancel an in-progress wire connection or component drag."""
+        if self._is_dragging:
+            self._revert_active_drag()
+            self.redraw()
+            self._on_status_message("Cancelled component move.")
+            return
+
         if self.wire_start_pin is not None:
             self.wire_start_pin = None
             self.redraw()
             self._on_status_message("Cancelled wire connection.")
+
+    def _clear_drag_state(self) -> None:
+        self._drag_comp_id = None
+        self._is_dragging = False
+        self._drag_blocked = False
+        if self.mode == "select":
+            self.configure(cursor="arrow")
+
+    def _revert_active_drag(self) -> None:
+        """Restore a dragged component back to its starting grid position."""
+        if self._drag_comp_id is not None and self._is_dragging:
+            comp = self.circuit.components.get(self._drag_comp_id)
+            if comp is not None:
+                comp.grid_x, comp.grid_y = self._drag_origin_grid
+        self._clear_drag_state()
+
+    def _is_grid_cell_occupied(
+        self, grid_x: int, grid_y: int, exclude_id: str | None = None
+    ) -> Component | None:
+        """Return the component occupying (grid_x, grid_y), or None if free."""
+        for existing in self.circuit.components.values():
+            if existing.component_id == exclude_id:
+                continue
+            if existing.grid_x == grid_x and existing.grid_y == grid_y:
+                return existing
+        return None
 
     # ------------------------------------------------------------------
     # Mouse Event Handlers
@@ -200,10 +248,81 @@ class CircuitCanvas(tk.Canvas):
         else:
             self._handle_select_click(x, y)
 
+    def _on_left_drag(self, event: tk.Event) -> None:
+        """Drag the selected component across snapped grid cells in Select mode."""
+        if self.mode != "select" or self._drag_comp_id is None:
+            return
+
+        comp = self.circuit.components.get(self._drag_comp_id)
+        if comp is None:
+            self._clear_drag_state()
+            return
+
+        x, y = float(event.x), float(event.y)
+        if not self._is_dragging:
+            if math.hypot(x - self._drag_start_px[0], y - self._drag_start_px[1]) < DRAG_THRESHOLD_PX:
+                return
+            self._is_dragging = True
+            self.configure(cursor="fleur")
+
+        target_gx = max(2, round(x / GRID_SIZE))
+        target_gy = max(2, round(y / GRID_SIZE))
+
+        if target_gx == comp.grid_x and target_gy == comp.grid_y:
+            return
+
+        blocker = self._is_grid_cell_occupied(
+            target_gx, target_gy, exclude_id=comp.component_id
+        )
+        comp.grid_x = target_gx
+        comp.grid_y = target_gy
+        self._drag_blocked = blocker is not None
+        self.redraw()
+
+        if blocker is not None:
+            self._on_status_message(
+                f"Grid ({target_gx}, {target_gy}) is occupied by {blocker.component_id}."
+            )
+        else:
+            self._on_status_message(
+                f"Moving {comp.component_id} -> grid ({target_gx}, {target_gy})..."
+            )
+
+    def _on_left_release(self, _event: tk.Event) -> None:
+        """Finalize or revert a component drag move on mouse release."""
+        if self.mode != "select" or self._drag_comp_id is None:
+            return
+
+        comp = self.circuit.components.get(self._drag_comp_id)
+        was_dragging = self._is_dragging
+        was_blocked = self._drag_blocked
+        origin_grid = self._drag_origin_grid
+        self._clear_drag_state()
+
+        if not was_dragging or comp is None:
+            return
+
+        if was_blocked:
+            comp.grid_x, comp.grid_y = origin_grid
+            self.redraw()
+            self._on_status_message(
+                f"Cannot drop {comp.component_id} on an occupied cell — returned to {origin_grid}."
+            )
+            return
+
+        if (comp.grid_x, comp.grid_y) != origin_grid:
+            self.redraw()
+            self._on_selection_change(comp)
+            self._on_circuit_change(f"Move {comp.component_id}")
+            self._on_status_message(
+                f"Moved {comp.component_id} to grid ({comp.grid_x}, {comp.grid_y})."
+            )
+
     def _on_double_click(self, event: tk.Event) -> None:
         """Toggle a Switch immediately when double-clicked in Select mode."""
         if self.mode != "select":
             return
+        self._revert_active_drag()
         hit_comp = self._find_component_at(float(event.x), float(event.y))
         if isinstance(hit_comp, Switch):
             hit_comp.toggle()
@@ -229,19 +348,19 @@ class CircuitCanvas(tk.Canvas):
         grid_x = max(2, round(x / GRID_SIZE))
         grid_y = max(2, round(y / GRID_SIZE))
 
-        for existing in self.circuit.components.values():
-            if existing.grid_x == grid_x and existing.grid_y == grid_y:
-                self._on_status_message(
-                    f"Grid cell ({grid_x}, {grid_y}) is already occupied by {existing.component_id}."
-                )
-                return
+        blocker = self._is_grid_cell_occupied(grid_x, grid_y)
+        if blocker is not None:
+            self._on_status_message(
+                f"Grid cell ({grid_x}, {grid_y}) is already occupied by {blocker.component_id}."
+            )
+            return
 
         comp = create_default_component(self.place_component_key, grid_x, grid_y)
         self.circuit.add_component(comp)
         self.selected_component_id = comp.component_id
         self.redraw()
         self._on_selection_change(comp)
-        self._on_circuit_change()
+        self._on_circuit_change(f"Place {comp.component_id}")
         self._on_status_message(
             f"Placed {comp.component_id} ({comp.component_type}) at grid ({grid_x}, {grid_y})."
         )
@@ -249,11 +368,21 @@ class CircuitCanvas(tk.Canvas):
     def _handle_select_click(self, x: float, y: float) -> None:
         hit_comp = self._find_component_at(x, y)
         self.selected_component_id = hit_comp.component_id if hit_comp else None
+
+        if hit_comp is not None:
+            self._drag_comp_id = hit_comp.component_id
+            self._drag_start_px = (x, y)
+            self._drag_origin_grid = (hit_comp.grid_x, hit_comp.grid_y)
+            self._is_dragging = False
+            self._drag_blocked = False
+        else:
+            self._clear_drag_state()
+
         self.redraw()
         self._on_selection_change(hit_comp)
         if hit_comp:
             self._on_status_message(
-                f"Selected {hit_comp.component_id} ({hit_comp.properties_summary()})."
+                f"Selected {hit_comp.component_id} ({hit_comp.properties_summary()}). Drag to move."
             )
         else:
             self._on_status_message("Selection cleared.")
@@ -293,7 +422,7 @@ class CircuitCanvas(tk.Canvas):
 
         self.redraw()
         self._on_selection_change(self.get_selected_component())
-        self._on_circuit_change()
+        self._on_circuit_change(f"Wire {wire.wire_id}")
         self._on_status_message(
             f"Connected {start_comp}.{start_term} to {end_comp}.{end_term} ({wire.wire_id})."
         )
@@ -307,7 +436,7 @@ class CircuitCanvas(tk.Canvas):
                 self.selected_component_id = None
             self.redraw()
             self._on_selection_change(self.get_selected_component())
-            self._on_circuit_change()
+            self._on_circuit_change(f"Delete {comp_id}")
             self._on_status_message(f"Deleted component {comp_id}.")
             return
 
@@ -317,7 +446,7 @@ class CircuitCanvas(tk.Canvas):
             self.circuit.remove_wire(wire_id)
             self.redraw()
             self._on_selection_change(self.get_selected_component())
-            self._on_circuit_change()
+            self._on_circuit_change(f"Delete {wire_id}")
             self._on_status_message(f"Deleted wire {wire_id}.")
             return
 
@@ -442,6 +571,7 @@ class CircuitCanvas(tk.Canvas):
                 active_pin=self.wire_start_pin,
             )
 
+        self._draw_drag_conflict_overlay()
         self._draw_simulation_overlays()
         self._draw_probe_markers()
 
@@ -497,6 +627,32 @@ class CircuitCanvas(tk.Canvas):
             fill=WIRE_PREVIEW_COLOR,
             width=2,
             dash=(5, 4),
+        )
+
+    def _draw_drag_conflict_overlay(self) -> None:
+        """Highlight an invalid occupied drop cell in red while dragging."""
+        if not (self._is_dragging and self._drag_blocked and self._drag_comp_id):
+            return
+        comp = self.circuit.components.get(self._drag_comp_id)
+        if comp is None:
+            return
+        cx = comp.grid_x * GRID_SIZE
+        cy = comp.grid_y * GRID_SIZE
+        self.create_rectangle(
+            cx - 34,
+            cy - 34,
+            cx + 34,
+            cy + 34,
+            outline="#ef4444",
+            width=2,
+            dash=(4, 3),
+        )
+        self.create_text(
+            cx,
+            cy - 44,
+            text="OCCUPIED",
+            fill="#ef4444",
+            font=("TkDefaultFont", 8, "bold"),
         )
 
     def _draw_simulation_overlays(self) -> None:

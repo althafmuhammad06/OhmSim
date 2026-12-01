@@ -11,14 +11,20 @@ from circuit_sim.gui.canvas import CircuitCanvas
 from circuit_sim.gui.multimeter_panel import VirtualMultimeterPanel
 from circuit_sim.gui.properties import PropertiesPanel
 from circuit_sim.gui.sidebar import ComponentSidebar
-from circuit_sim.io import DEMO_PRESETS, get_demo_circuit, load_circuit, save_circuit
+from circuit_sim.io import (
+    DEMO_PRESETS,
+    HistoryManager,
+    get_demo_circuit,
+    load_circuit,
+    save_circuit,
+)
 from circuit_sim.models import Circuit, Component, Switch
 
 DEMO_PLACEHOLDER = "Load Demo..."
 
 
 class CircuitSimulatorApp(ctk.CTk):
-    """Top-level desktop window coordinating canvas, solver, properties, and multimeter."""
+    """Top-level desktop window coordinating canvas, solver, history, properties, and multimeter."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -27,18 +33,20 @@ class CircuitSimulatorApp(ctk.CTk):
         ctk.set_default_color_theme("blue")
 
         self.circuit = Circuit("Workspace Circuit")
+        self.history = HistoryManager(self.circuit)
         self.solver = DCSolver()
         self.sim_running: bool = False
         self.last_result: SimulationResult | None = None
         self.current_filepath: Path | None = None
 
         self._update_window_title()
-        self.geometry("1280x780")
-        self.minsize(1100, 640)
+        self.geometry("1320x780")
+        self.minsize(1140, 640)
 
         self._build_layout()
         self._bind_shortcuts()
         self._refresh_panels()
+        self._update_history_buttons()
 
     def _update_window_title(self) -> None:
         self.title(f"CircuitLab — {self.circuit.name}")
@@ -59,7 +67,7 @@ class CircuitSimulatorApp(ctk.CTk):
 
         ctk.CTkLabel(
             toolbar, text="Tool:", font=ctk.CTkFont(size=12, weight="bold")
-        ).pack(side="left", padx=(12, 6), pady=8)
+        ).pack(side="left", padx=(10, 5), pady=8)
 
         self.mode_selector = ctk.CTkSegmentedButton(
             toolbar,
@@ -67,56 +75,79 @@ class CircuitSimulatorApp(ctk.CTk):
             command=self._on_mode_segment_change,
         )
         self.mode_selector.set("Select")
-        self.mode_selector.pack(side="left", padx=4, pady=8)
+        self.mode_selector.pack(side="left", padx=3, pady=8)
 
         ctk.CTkButton(
             toolbar,
-            text="Rotate 90°",
-            width=88,
+            text="Rotate",
+            width=66,
             fg_color="#334155",
             hover_color="#475569",
             command=self._on_rotate_clicked,
-        ).pack(side="left", padx=(10, 4), pady=8)
+        ).pack(side="left", padx=(8, 3), pady=8)
+
+        # Undo / Redo controls.
+        self.undo_btn = ctk.CTkButton(
+            toolbar,
+            text="↶ Undo",
+            width=68,
+            fg_color="#334155",
+            hover_color="#475569",
+            state="disabled",
+            command=self._on_undo,
+        )
+        self.undo_btn.pack(side="left", padx=(8, 2), pady=8)
+
+        self.redo_btn = ctk.CTkButton(
+            toolbar,
+            text="↷ Redo",
+            width=68,
+            fg_color="#334155",
+            hover_color="#475569",
+            state="disabled",
+            command=self._on_redo,
+        )
+        self.redo_btn.pack(side="left", padx=(2, 6), pady=8)
 
         ctk.CTkButton(
             toolbar,
             text="Clear",
-            width=62,
+            width=56,
             fg_color="#7f1d1d",
             hover_color="#991b1b",
             command=self._on_clear_clicked,
-        ).pack(side="left", padx=4, pady=8)
+        ).pack(side="left", padx=3, pady=8)
 
         # File & educational demo controls.
         ctk.CTkButton(
             toolbar,
             text="Save",
-            width=60,
+            width=54,
             fg_color="#1e293b",
             hover_color="#334155",
             command=self._on_save_clicked,
-        ).pack(side="left", padx=(12, 3), pady=8)
+        ).pack(side="left", padx=(8, 2), pady=8)
 
         ctk.CTkButton(
             toolbar,
             text="Load",
-            width=60,
+            width=54,
             fg_color="#1e293b",
             hover_color="#334155",
             command=self._on_load_clicked,
-        ).pack(side="left", padx=3, pady=8)
+        ).pack(side="left", padx=2, pady=8)
 
         self.demo_menu = ctk.CTkOptionMenu(
             toolbar,
             values=list(DEMO_PRESETS.keys()),
-            width=190,
+            width=165,
             fg_color="#1e3a8a",
             button_color="#1d4ed8",
             button_hover_color="#2563eb",
             command=self._on_demo_selected,
         )
         self.demo_menu.set(DEMO_PLACEHOLDER)
-        self.demo_menu.pack(side="left", padx=(8, 4), pady=8)
+        self.demo_menu.pack(side="left", padx=(6, 4), pady=8)
 
         # Simulation controls on the right side of the toolbar.
         self.sim_badge = ctk.CTkLabel(
@@ -126,41 +157,41 @@ class CircuitSimulatorApp(ctk.CTk):
             fg_color="#1e293b",
             text_color="#94a3b8",
             corner_radius=6,
-            width=82,
+            width=76,
             height=26,
         )
-        self.sim_badge.pack(side="right", padx=(6, 12), pady=8)
+        self.sim_badge.pack(side="right", padx=(4, 10), pady=8)
 
         self.reset_btn = ctk.CTkButton(
             toolbar,
             text="Reset",
-            width=64,
+            width=58,
             fg_color="#334155",
             hover_color="#475569",
             command=self._on_reset_simulation,
         )
-        self.reset_btn.pack(side="right", padx=3, pady=8)
+        self.reset_btn.pack(side="right", padx=2, pady=8)
 
         self.stop_btn = ctk.CTkButton(
             toolbar,
             text="Stop",
-            width=64,
+            width=56,
             fg_color="#b45309",
             hover_color="#d97706",
             state="disabled",
             command=self._on_stop_simulation,
         )
-        self.stop_btn.pack(side="right", padx=3, pady=8)
+        self.stop_btn.pack(side="right", padx=2, pady=8)
 
         self.run_btn = ctk.CTkButton(
             toolbar,
             text="▶ Run",
-            width=76,
+            width=70,
             fg_color="#15803d",
             hover_color="#16a34a",
             command=self._on_run_simulation,
         )
-        self.run_btn.pack(side="right", padx=3, pady=8)
+        self.run_btn.pack(side="right", padx=2, pady=8)
 
     def _build_sidebar(self) -> None:
         self.sidebar = ComponentSidebar(
@@ -237,7 +268,7 @@ class CircuitSimulatorApp(ctk.CTk):
 
         self.status_label = ctk.CTkLabel(
             bar,
-            text="Ready — Build a circuit or choose an educational starter from 'Load Demo...'.",
+            text="Ready — Drag components in Select mode to move, Ctrl+Z / Ctrl+Y to undo/redo.",
             font=ctk.CTkFont(size=11),
             text_color="#94a3b8",
         )
@@ -251,6 +282,10 @@ class CircuitSimulatorApp(ctk.CTk):
         self.bind("<Escape>", self._on_escape)
         self.bind("<Control-s>", lambda _e: self._on_save_clicked())
         self.bind("<Control-o>", lambda _e: self._on_load_clicked())
+        self.bind("<Control-z>", self._on_undo_shortcut)
+        self.bind("<Control-Z>", self._on_redo_shortcut)
+        self.bind("<Control-y>", self._on_redo_shortcut)
+        self.bind("<Control-Y>", self._on_redo_shortcut)
 
     def _is_text_input_focused(self) -> bool:
         """Return True if focus is inside an Entry or Text widget."""
@@ -258,13 +293,79 @@ class CircuitSimulatorApp(ctk.CTk):
         return isinstance(focused, (tk.Entry, tk.Text))
 
     # ------------------------------------------------------------------
+    # Undo / Redo History Management
+    # ------------------------------------------------------------------
+
+    def _record_history(self, description: str) -> None:
+        self.history.push(self.circuit, description)
+        self._update_history_buttons()
+
+    def _update_history_buttons(self) -> None:
+        self.undo_btn.configure(
+            state="normal" if self.history.can_undo else "disabled"
+        )
+        self.redo_btn.configure(
+            state="normal" if self.history.can_redo else "disabled"
+        )
+
+    def _apply_restored_circuit(self, restored: Circuit, status_msg: str) -> None:
+        """Swap in an undone/redone circuit while preserving selection and sim consistency."""
+        prev_selected = self.canvas.selected_component_id
+
+        self.circuit = restored
+        self.canvas.circuit = restored
+        self.canvas.cancel_active_action()
+        self.canvas.selected_component_id = (
+            prev_selected if prev_selected in restored.components else None
+        )
+
+        self._update_window_title()
+        self._update_history_buttons()
+
+        if self.sim_running:
+            self._run_solver()
+            self._set_status(status_msg)
+        else:
+            self.last_result = None
+            self.canvas.set_simulation_result(None)
+            self._refresh_panels()
+            self._set_status(status_msg)
+
+    def _on_undo(self) -> None:
+        res = self.history.undo()
+        if res is None:
+            return
+        restored, undone_action = res
+        self._apply_restored_circuit(restored, f"Undid: {undone_action}")
+
+    def _on_redo(self) -> None:
+        res = self.history.redo()
+        if res is None:
+            return
+        restored, redone_action = res
+        self._apply_restored_circuit(restored, f"Redid: {redone_action}")
+
+    def _on_undo_shortcut(self, _event: object) -> None:
+        if not self._is_text_input_focused():
+            self._on_undo()
+
+    def _on_redo_shortcut(self, _event: object) -> None:
+        if not self._is_text_input_focused():
+            self._on_redo()
+
+    # ------------------------------------------------------------------
     # Save / Load & Demo Presets
     # ------------------------------------------------------------------
 
     def _load_circuit_into_workspace(
-        self, new_circuit: Circuit, status_msg: str, filepath: Path | None = None
+        self,
+        new_circuit: Circuit,
+        status_msg: str,
+        filepath: Path | None = None,
+        reset_history: bool = True,
+        history_label: str = "Load circuit",
     ) -> None:
-        """Replace the active circuit cleanly and reset GUI/simulation state."""
+        """Replace the active circuit cleanly and synchronize GUI, history, and sim state."""
         self.sim_running = False
         self.last_result = None
         self.stop_btn.configure(state="disabled")
@@ -284,6 +385,12 @@ class CircuitSimulatorApp(ctk.CTk):
         self.canvas.set_mode("select")
         self.multimeter_panel.reset_probes()
 
+        if reset_history:
+            self.history.reset(self.circuit, history_label)
+        else:
+            self.history.push(self.circuit, history_label)
+
+        self._update_history_buttons()
         self._update_window_title()
         self._refresh_panels()
         self._set_status(status_msg)
@@ -334,6 +441,8 @@ class CircuitSimulatorApp(ctk.CTk):
             loaded,
             status_msg=f"Loaded '{path.name}' ({len(loaded.components)} components). Click Run to simulate.",
             filepath=path,
+            reset_history=True,
+            history_label=f"Load {path.name}",
         )
 
     def _on_demo_selected(self, preset_name: str) -> None:
@@ -345,6 +454,8 @@ class CircuitSimulatorApp(ctk.CTk):
             demo_circuit,
             status_msg=f"Loaded demo '{preset_name}'. Click ▶ Run to observe behavior.",
             filepath=None,
+            reset_history=True,
+            history_label=f"Load demo: {preset_name}",
         )
 
     # ------------------------------------------------------------------
@@ -425,14 +536,19 @@ class CircuitSimulatorApp(ctk.CTk):
             self.canvas.delete_selected()
 
     def _on_clear_clicked(self) -> None:
+        if not self.circuit.components and not self.circuit.wires:
+            self._set_status("Workspace is already empty.")
+            return
         self._load_circuit_into_workspace(
             Circuit("Workspace Circuit"),
-            status_msg="Workspace cleared.",
+            status_msg="Workspace cleared (press Ctrl+Z to undo).",
             filepath=None,
+            reset_history=False,
+            history_label="Clear workspace",
         )
 
     def _on_escape(self, _event: object) -> None:
-        if self.canvas.wire_start_pin is not None:
+        if self.canvas.has_active_action():
             self.canvas.cancel_active_action()
         else:
             self.sidebar.set_active(None)
@@ -448,7 +564,8 @@ class CircuitSimulatorApp(ctk.CTk):
         )
         self.properties_panel.set_component(component, reading)
 
-    def _on_circuit_modified(self) -> None:
+    def _on_circuit_modified(self, action_label: str = "Edit circuit") -> None:
+        self._record_history(action_label)
         if self.sim_running:
             self._run_solver()
         else:
@@ -456,6 +573,7 @@ class CircuitSimulatorApp(ctk.CTk):
 
     def _on_property_changed(self, component: Component) -> None:
         self.canvas.redraw()
+        self._record_history(f"Edit {component.component_id}")
         if self.sim_running:
             self._run_solver()
         else:
@@ -465,6 +583,7 @@ class CircuitSimulatorApp(ctk.CTk):
         )
 
     def _on_switch_toggled(self, switch: Switch) -> None:
+        self._record_history(f"Toggle {switch.component_id}")
         if self.sim_running:
             self._run_solver()
         else:
