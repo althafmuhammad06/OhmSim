@@ -1,6 +1,8 @@
 """Main CustomTkinter application window for the 2D Circuit Simulator."""
 
+from pathlib import Path
 import tkinter as tk
+from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 
@@ -9,7 +11,10 @@ from circuit_sim.gui.canvas import CircuitCanvas
 from circuit_sim.gui.multimeter_panel import VirtualMultimeterPanel
 from circuit_sim.gui.properties import PropertiesPanel
 from circuit_sim.gui.sidebar import ComponentSidebar
+from circuit_sim.io import DEMO_PRESETS, get_demo_circuit, load_circuit, save_circuit
 from circuit_sim.models import Circuit, Component, Switch
+
+DEMO_PLACEHOLDER = "Load Demo..."
 
 
 class CircuitSimulatorApp(ctk.CTk):
@@ -21,18 +26,22 @@ class CircuitSimulatorApp(ctk.CTk):
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("blue")
 
-        self.title("CircuitLab — 2D DC Circuit Simulator & Demonstrator")
-        self.geometry("1260x760")
-        self.minsize(980, 620)
-
         self.circuit = Circuit("Workspace Circuit")
         self.solver = DCSolver()
         self.sim_running: bool = False
         self.last_result: SimulationResult | None = None
+        self.current_filepath: Path | None = None
+
+        self._update_window_title()
+        self.geometry("1280x780")
+        self.minsize(1100, 640)
 
         self._build_layout()
         self._bind_shortcuts()
         self._refresh_panels()
+
+    def _update_window_title(self) -> None:
+        self.title(f"CircuitLab — {self.circuit.name}")
 
     def _build_layout(self) -> None:
         self.grid_rowconfigure(1, weight=1)
@@ -50,7 +59,7 @@ class CircuitSimulatorApp(ctk.CTk):
 
         ctk.CTkLabel(
             toolbar, text="Tool:", font=ctk.CTkFont(size=12, weight="bold")
-        ).pack(side="left", padx=(14, 6), pady=8)
+        ).pack(side="left", padx=(12, 6), pady=8)
 
         self.mode_selector = ctk.CTkSegmentedButton(
             toolbar,
@@ -62,21 +71,52 @@ class CircuitSimulatorApp(ctk.CTk):
 
         ctk.CTkButton(
             toolbar,
-            text="Rotate 90° (R)",
-            width=110,
+            text="Rotate 90°",
+            width=88,
             fg_color="#334155",
             hover_color="#475569",
             command=self._on_rotate_clicked,
-        ).pack(side="left", padx=(14, 4), pady=8)
+        ).pack(side="left", padx=(10, 4), pady=8)
 
         ctk.CTkButton(
             toolbar,
-            text="Clear All",
-            width=84,
+            text="Clear",
+            width=62,
             fg_color="#7f1d1d",
             hover_color="#991b1b",
             command=self._on_clear_clicked,
         ).pack(side="left", padx=4, pady=8)
+
+        # File & educational demo controls.
+        ctk.CTkButton(
+            toolbar,
+            text="Save",
+            width=60,
+            fg_color="#1e293b",
+            hover_color="#334155",
+            command=self._on_save_clicked,
+        ).pack(side="left", padx=(12, 3), pady=8)
+
+        ctk.CTkButton(
+            toolbar,
+            text="Load",
+            width=60,
+            fg_color="#1e293b",
+            hover_color="#334155",
+            command=self._on_load_clicked,
+        ).pack(side="left", padx=3, pady=8)
+
+        self.demo_menu = ctk.CTkOptionMenu(
+            toolbar,
+            values=list(DEMO_PRESETS.keys()),
+            width=190,
+            fg_color="#1e3a8a",
+            button_color="#1d4ed8",
+            button_hover_color="#2563eb",
+            command=self._on_demo_selected,
+        )
+        self.demo_menu.set(DEMO_PLACEHOLDER)
+        self.demo_menu.pack(side="left", padx=(8, 4), pady=8)
 
         # Simulation controls on the right side of the toolbar.
         self.sim_badge = ctk.CTkLabel(
@@ -86,15 +126,15 @@ class CircuitSimulatorApp(ctk.CTk):
             fg_color="#1e293b",
             text_color="#94a3b8",
             corner_radius=6,
-            width=86,
+            width=82,
             height=26,
         )
-        self.sim_badge.pack(side="right", padx=(6, 14), pady=8)
+        self.sim_badge.pack(side="right", padx=(6, 12), pady=8)
 
         self.reset_btn = ctk.CTkButton(
             toolbar,
             text="Reset",
-            width=70,
+            width=64,
             fg_color="#334155",
             hover_color="#475569",
             command=self._on_reset_simulation,
@@ -104,7 +144,7 @@ class CircuitSimulatorApp(ctk.CTk):
         self.stop_btn = ctk.CTkButton(
             toolbar,
             text="Stop",
-            width=70,
+            width=64,
             fg_color="#b45309",
             hover_color="#d97706",
             state="disabled",
@@ -115,7 +155,7 @@ class CircuitSimulatorApp(ctk.CTk):
         self.run_btn = ctk.CTkButton(
             toolbar,
             text="▶ Run",
-            width=82,
+            width=76,
             fg_color="#15803d",
             hover_color="#16a34a",
             command=self._on_run_simulation,
@@ -162,7 +202,6 @@ class CircuitSimulatorApp(ctk.CTk):
         )
         self.multimeter_panel.pack(fill="x", padx=6, pady=6)
 
-        # Compact topology & diagnostics card.
         netlist_card = ctk.CTkFrame(right_panel, corner_radius=8, fg_color="#1e293b")
         netlist_card.pack(fill="x", padx=6, pady=6)
 
@@ -198,7 +237,7 @@ class CircuitSimulatorApp(ctk.CTk):
 
         self.status_label = ctk.CTkLabel(
             bar,
-            text="Ready — Place components, connect wires, then click Run.",
+            text="Ready — Build a circuit or choose an educational starter from 'Load Demo...'.",
             font=ctk.CTkFont(size=11),
             text_color="#94a3b8",
         )
@@ -210,11 +249,103 @@ class CircuitSimulatorApp(ctk.CTk):
         self.bind("<Delete>", self._on_delete_shortcut)
         self.bind("<BackSpace>", self._on_delete_shortcut)
         self.bind("<Escape>", self._on_escape)
+        self.bind("<Control-s>", lambda _e: self._on_save_clicked())
+        self.bind("<Control-o>", lambda _e: self._on_load_clicked())
 
     def _is_text_input_focused(self) -> bool:
         """Return True if focus is inside an Entry or Text widget."""
         focused = self.focus_get()
         return isinstance(focused, (tk.Entry, tk.Text))
+
+    # ------------------------------------------------------------------
+    # Save / Load & Demo Presets
+    # ------------------------------------------------------------------
+
+    def _load_circuit_into_workspace(
+        self, new_circuit: Circuit, status_msg: str, filepath: Path | None = None
+    ) -> None:
+        """Replace the active circuit cleanly and reset GUI/simulation state."""
+        self.sim_running = False
+        self.last_result = None
+        self.stop_btn.configure(state="disabled")
+        self.sim_badge.configure(
+            text="STOPPED", fg_color="#1e293b", text_color="#94a3b8"
+        )
+
+        self.circuit = new_circuit
+        self.current_filepath = filepath
+        self.canvas.circuit = new_circuit
+        self.canvas.selected_component_id = None
+        self.canvas.wire_start_pin = None
+        self.canvas.set_simulation_result(None)
+
+        self.sidebar.set_active(None)
+        self.mode_selector.set("Select")
+        self.canvas.set_mode("select")
+        self.multimeter_panel.reset_probes()
+
+        self._update_window_title()
+        self._refresh_panels()
+        self._set_status(status_msg)
+
+    def _on_save_clicked(self) -> None:
+        initial_name = (
+            self.current_filepath.name
+            if self.current_filepath
+            else "my_circuit.json"
+        )
+        selected = filedialog.asksaveasfilename(
+            title="Save Circuit as JSON",
+            defaultextension=".json",
+            initialfile=initial_name,
+            filetypes=[("Circuit JSON files", "*.json"), ("All files", "*.*")],
+        )
+        if not selected:
+            return
+
+        path = Path(selected)
+        self.circuit.name = path.stem
+        try:
+            save_circuit(self.circuit, path)
+        except OSError as exc:
+            messagebox.showerror("Save Failed", f"Could not save file:\n{exc}")
+            return
+
+        self.current_filepath = path
+        self._update_window_title()
+        self._set_status(f"Saved circuit to '{path.name}'.")
+
+    def _on_load_clicked(self) -> None:
+        selected = filedialog.askopenfilename(
+            title="Load Circuit from JSON",
+            filetypes=[("Circuit JSON files", "*.json"), ("All files", "*.*")],
+        )
+        if not selected:
+            return
+
+        path = Path(selected)
+        try:
+            loaded = load_circuit(path)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("Load Failed", f"Could not load circuit:\n{exc}")
+            return
+
+        self._load_circuit_into_workspace(
+            loaded,
+            status_msg=f"Loaded '{path.name}' ({len(loaded.components)} components). Click Run to simulate.",
+            filepath=path,
+        )
+
+    def _on_demo_selected(self, preset_name: str) -> None:
+        if preset_name == DEMO_PLACEHOLDER:
+            return
+        demo_circuit = get_demo_circuit(preset_name)
+        self.demo_menu.set(DEMO_PLACEHOLDER)
+        self._load_circuit_into_workspace(
+            demo_circuit,
+            status_msg=f"Loaded demo '{preset_name}'. Click ▶ Run to observe behavior.",
+            filepath=None,
+        )
 
     # ------------------------------------------------------------------
     # Simulation Execution
@@ -294,23 +425,11 @@ class CircuitSimulatorApp(ctk.CTk):
             self.canvas.delete_selected()
 
     def _on_clear_clicked(self) -> None:
-        self.sim_running = False
-        self.last_result = None
-        self.stop_btn.configure(state="disabled")
-        self.sim_badge.configure(
-            text="STOPPED", fg_color="#1e293b", text_color="#94a3b8"
+        self._load_circuit_into_workspace(
+            Circuit("Workspace Circuit"),
+            status_msg="Workspace cleared.",
+            filepath=None,
         )
-        self.circuit.components.clear()
-        self.circuit.wires.clear()
-        self.circuit.nodes.clear()
-        self.circuit._id_counters.clear()
-        self.circuit._wire_counter = 0
-        self.canvas.selected_component_id = None
-        self.canvas.wire_start_pin = None
-        self.canvas.set_simulation_result(None)
-        self.multimeter_panel.reset_probes()
-        self._refresh_panels()
-        self._set_status("Workspace cleared.")
 
     def _on_escape(self, _event: object) -> None:
         if self.canvas.wire_start_pin is not None:
