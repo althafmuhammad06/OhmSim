@@ -9,6 +9,7 @@ from circuit_sim.models import (
     Circuit,
     Component,
     DCVoltageSource,
+    DEFAULT_WIRE_COLOR,
     Diode,
     Ground,
     Inductor,
@@ -151,6 +152,8 @@ def circuit_to_dict(circuit: Circuit) -> dict[str, Any]:
                 "start_terminal": wire.start_terminal,
                 "end_component_id": wire.end_component_id,
                 "end_terminal": wire.end_terminal,
+                "color": wire.color,
+                "waypoints": [[gx, gy] for gx, gy in wire.waypoints],
             }
             for wire in circuit.wires.values()
         ],
@@ -185,13 +188,25 @@ def circuit_from_dict(data: dict[str, Any]) -> Circuit:
         if not isinstance(wire_item, dict):
             raise ValueError("Each entry in 'wires' must be an object.")
         try:
+            raw_waypoints = wire_item.get("waypoints", [])
+            if not isinstance(raw_waypoints, list):
+                raise ValueError("Wire 'waypoints' must be a list of [x, y] pairs.")
+            waypoints: list[tuple[int, int]] = []
+            for pt in raw_waypoints:
+                if not isinstance(pt, (list, tuple)) or len(pt) != 2:
+                    raise ValueError(f"Invalid waypoint entry: {pt!r}")
+                waypoints.append((int(pt[0]), int(pt[1])))
+
+            color = str(wire_item.get("color", DEFAULT_WIRE_COLOR))
             circuit.connect(
                 str(wire_item["start_component_id"]),
                 str(wire_item["start_terminal"]),
                 str(wire_item["end_component_id"]),
                 str(wire_item["end_terminal"]),
+                color=color,
+                waypoints=waypoints,
             )
-        except (KeyError, ValueError) as exc:
+        except (KeyError, TypeError, ValueError) as exc:
             raise ValueError(f"Invalid wire entry in circuit file: {exc}") from exc
 
     return circuit

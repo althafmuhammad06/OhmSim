@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass, field
 
+DEFAULT_WIRE_COLOR: str = "#38bdf8"
+
 
 @dataclass
 class Terminal:
@@ -53,13 +55,19 @@ class Node:
 
 @dataclass(frozen=True)
 class Wire:
-    """A physical connection between two component terminals."""
+    """A physical connection between two component terminals.
+
+    `color` and `waypoints` are purely cosmetic/routing metadata and never
+    affect electrical node topology or simulation math.
+    """
 
     wire_id: str
     start_component_id: str
     start_terminal: str
     end_component_id: str
     end_terminal: str
+    color: str = DEFAULT_WIRE_COLOR
+    waypoints: tuple[tuple[int, int], ...] = ()
 
     @property
     def start_key(self) -> tuple[str, str]:

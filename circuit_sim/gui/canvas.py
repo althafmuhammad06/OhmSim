@@ -5,6 +5,14 @@ import math
 import tkinter as tk
 
 from circuit_sim.engine import SimulationResult, format_engineering
+from circuit_sim.gui.grid import (
+    SnapTarget,
+    build_orthogonal_route,
+    point_to_segment_distance,
+    resolve_wire_snap_target,
+    snap_pixel_to_grid,
+    wire_polyline_pixels,
+)
 from circuit_sim.gui.symbols import (
     GRID_SIZE,
     draw_component,
@@ -15,6 +23,7 @@ from circuit_sim.models import (
     Circuit,
     Component,
     DCVoltageSource,
+    DEFAULT_WIRE_COLOR,
     Diode,
     Ground,
     Inductor,
@@ -26,9 +35,9 @@ from circuit_sim.models import (
 
 BG_COLOR = "#111827"
 GRID_DOT_COLOR = "#273449"
-WIRE_COLOR = "#38bdf8"
-WIRE_GND_COLOR = "#22c55e"
-WIRE_PREVIEW_COLOR = "#f97316"
+WIRE_SELECTED_HALO = "#facc15"
+SNAP_TERMINAL_COLOR = "#f97316"
+SNAP_GRID_COLOR = "#38bdf8"
 DRAG_THRESHOLD_PX: float = 6.0
 
 
@@ -53,23 +62,8 @@ def create_default_component(comp_key: str, grid_x: int, grid_y: int) -> Compone
     raise ValueError(f"Unknown component key: {comp_key}")
 
 
-def _point_to_segment_distance(
-    px: float, py: float, x1: float, y1: float, x2: float, y2: float
-) -> float:
-    """Return shortest Euclidean distance from point (px, py) to segment (x1,y1)-(x2,y2)."""
-    dx = x2 - x1
-    dy = y2 - y1
-    seg_len_sq = dx * dx + dy * dy
-    if seg_len_sq == 0.0:
-        return math.hypot(px - x1, py - y1)
-    t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / seg_len_sq))
-    proj_x = x1 + t * dx
-    proj_y = y1 + t * dy
-    return math.hypot(px - proj_x, py - proj_y)
-
-
 class CircuitCanvas(tk.Canvas):
-    """2D schematic workspace supporting place, select, move, wire, delete, switches, and probes."""
+    """2D schematic workspace supporting place, select, move, waypoint wiring, and probes."""
 
     def __init__(
         self,
@@ -80,6 +74,8 @@ class CircuitCanvas(tk.Canvas):
         on_status_message: Callable[[str], None],
         on_switch_toggled: Callable[[Switch], None] | None = None,
         on_probe_picked: Callable[[str, str], None] | None = None,
+        on_canvas_interact: Callable[[], None] | None = None,
+        on_wire_selected: Callable[[Wire | None], None] | None = None,
     ) -> None:
         super().__init__(
             master,
@@ -93,14 +89,21 @@ class CircuitCanvas(tk.Canvas):
         self._on_status_message = on_status_message
         self._on_switch_toggled = on_switch_toggled
         self._on_probe_picked = on_probe_picked
+        self._on_canvas_interact = on_canvas_interact
+        self._on_wire_selected = on_wire_selected
 
         # Modes: "select", "place", "wire", "delete", "probe_node", "probe_component"
         self.mode: str = "select"
         self.place_component_key: str | None = None
         self.probe_role: str | None = None
         self.selected_component_id: str | None = None
+        self.selected_wire_id: str | None = None
+
+        # Wire drawing & snapping state.
+        self.active_wire_color: str = DEFAULT_WIRE_COLOR
         self.wire_start_pin: tuple[str, str] | None = None
-        self._mouse_pos: tuple[float, float] | None = None
+        self.wire_waypoints: list[tuple[int, int]] = []
+        self._snap_target: SnapTarget | None = None
 
         # Component drag-move state (used only in Select mode).
         self._drag_comp_id: str | None = None
@@ -118,6 +121,7 @@ class CircuitCanvas(tk.Canvas):
         self.bind("<Double-Button-1>", self._on_double_click)
         self.bind("<Button-3>", self._on_right_click)
         self.bind("<Motion>", self._on_mouse_move)
+        self.bind("<Leave>", self._on_mouse_leave)
         self.bind("<Configure>", lambda _e: self.redraw())
 
     def set_mode(
@@ -130,8 +134,15 @@ class CircuitCanvas(tk.Canvas):
         self._revert_active_drag()
         self.mode = mode
         self.place_component_key = comp_key if mode == "place" else None
-        self.probe_role = probe_role if mode in ("probe_node", "probe_component") else None
+        self.probe_role = (
+            probe_role if mode in ("probe_node", "probe_component") else None
+        )
         self.wire_start_pin = None
+        self.wire_waypoints.clear()
+        self._snap_target = None
+
+        if mode != "select":
+            self.selected_wire_id = None
 
         cursors = {
             "select": "arrow",
@@ -143,6 +154,12 @@ class CircuitCanvas(tk.Canvas):
         }
         self.configure(cursor=cursors.get(mode, "arrow"))
         self.redraw()
+
+    def set_active_wire_color(self, hex_color: str) -> None:
+        """Set the colour used for newly drawn wires."""
+        self.active_wire_color = hex_color
+        if self.mode == "wire":
+            self.redraw()
 
     def set_simulation_result(self, result: SimulationResult | None) -> None:
         """Attach or clear live simulation data used for schematic overlays."""
@@ -160,6 +177,27 @@ class CircuitCanvas(tk.Canvas):
             return None
         return self.circuit.components.get(self.selected_component_id)
 
+    def get_selected_wire(self) -> Wire | None:
+        """Return the currently selected Wire object, or None."""
+        if self.selected_wire_id is None:
+            return None
+        return self.circuit.wires.get(self.selected_wire_id)
+
+    def recolor_selected_wire(self, hex_color: str, color_name: str) -> bool:
+        """Recolour the currently selected wire and record it as an undoable edit."""
+        wire = self.get_selected_wire()
+        if wire is None:
+            return False
+        if wire.color.lower() == hex_color.lower():
+            self._on_status_message(f"Wire {wire.wire_id} is already {color_name}.")
+            return True
+
+        self.circuit.set_wire_color(wire.wire_id, hex_color)
+        self.redraw()
+        self._on_circuit_change(f"Recolour {wire.wire_id}")
+        self._on_status_message(f"Changed {wire.wire_id} colour to {color_name}.")
+        return True
+
     def rotate_selected(self) -> None:
         """Rotate the selected component clockwise by 90 degrees."""
         comp = self.get_selected_component()
@@ -173,21 +211,43 @@ class CircuitCanvas(tk.Canvas):
         self._on_status_message(f"Rotated {comp.component_id} to {comp.rotation}°.")
 
     def delete_selected(self) -> None:
-        """Delete the currently selected component and its attached wires."""
+        """Delete the currently selected component or wire."""
         comp = self.get_selected_component()
-        if comp is None:
+        if comp is not None:
+            comp_id = comp.component_id
+            self.circuit.remove_component(comp_id)
+            self.selected_component_id = None
+            self.redraw()
+            self._on_selection_change(None)
+            self._on_circuit_change(f"Delete {comp_id}")
+            self._on_status_message(f"Deleted component {comp_id}.")
             return
-        comp_id = comp.component_id
-        self.circuit.remove_component(comp_id)
-        self.selected_component_id = None
-        self.redraw()
-        self._on_selection_change(None)
-        self._on_circuit_change(f"Delete {comp_id}")
-        self._on_status_message(f"Deleted component {comp_id}.")
+
+        wire = self.get_selected_wire()
+        if wire is not None:
+            wire_id = wire.wire_id
+            self.circuit.remove_wire(wire_id)
+            self.selected_wire_id = None
+            self.redraw()
+            if self._on_wire_selected:
+                self._on_wire_selected(None)
+            self._on_circuit_change(f"Delete {wire_id}")
+            self._on_status_message(f"Deleted wire {wire_id}.")
 
     def has_active_action(self) -> bool:
         """Return True if a wire draw or component drag is currently in progress."""
         return self.wire_start_pin is not None or self._is_dragging
+
+    def has_wire_waypoints(self) -> bool:
+        """Return True if an active wire draft has placed grid bends."""
+        return self.wire_start_pin is not None and len(self.wire_waypoints) > 0
+
+    def pop_last_wire_waypoint(self) -> None:
+        """Remove the most recently placed bend from an in-progress wire."""
+        if self.has_wire_waypoints():
+            removed = self.wire_waypoints.pop()
+            self.redraw()
+            self._on_status_message(f"Removed last wire bend at grid {removed}.")
 
     def cancel_active_action(self) -> None:
         """Cancel an in-progress wire connection or component drag."""
@@ -199,6 +259,7 @@ class CircuitCanvas(tk.Canvas):
 
         if self.wire_start_pin is not None:
             self.wire_start_pin = None
+            self.wire_waypoints.clear()
             self.redraw()
             self._on_status_message("Cancelled wire connection.")
 
@@ -228,11 +289,22 @@ class CircuitCanvas(tk.Canvas):
                 return existing
         return None
 
+    def _get_pin_grid_coords(self, pin: tuple[str, str]) -> tuple[int, int] | None:
+        """Return the integer grid coordinates of a component terminal."""
+        comp = self.circuit.components.get(pin[0])
+        if comp is None:
+            return None
+        px, py = get_terminal_pixel_positions(comp)[pin[1]]
+        return (round(px / GRID_SIZE), round(py / GRID_SIZE))
+
     # ------------------------------------------------------------------
     # Mouse Event Handlers
     # ------------------------------------------------------------------
 
     def _on_left_click(self, event: tk.Event) -> None:
+        if self._on_canvas_interact:
+            self._on_canvas_interact()
+
         x, y = float(event.x), float(event.y)
 
         if self.mode == "place":
@@ -260,14 +332,15 @@ class CircuitCanvas(tk.Canvas):
 
         x, y = float(event.x), float(event.y)
         if not self._is_dragging:
-            if math.hypot(x - self._drag_start_px[0], y - self._drag_start_px[1]) < DRAG_THRESHOLD_PX:
+            if (
+                math.hypot(x - self._drag_start_px[0], y - self._drag_start_px[1])
+                < DRAG_THRESHOLD_PX
+            ):
                 return
             self._is_dragging = True
             self.configure(cursor="fleur")
 
-        target_gx = max(2, round(x / GRID_SIZE))
-        target_gy = max(2, round(y / GRID_SIZE))
-
+        target_gx, target_gy = snap_pixel_to_grid(x, y, grid_size=GRID_SIZE, min_grid=2)
         if target_gx == comp.grid_x and target_gy == comp.grid_y:
             return
 
@@ -327,6 +400,7 @@ class CircuitCanvas(tk.Canvas):
         if isinstance(hit_comp, Switch):
             hit_comp.toggle()
             self.selected_component_id = hit_comp.component_id
+            self.selected_wire_id = None
             self.redraw()
             if self._on_switch_toggled:
                 self._on_switch_toggled(hit_comp)
@@ -337,16 +411,22 @@ class CircuitCanvas(tk.Canvas):
         self.cancel_active_action()
 
     def _on_mouse_move(self, event: tk.Event) -> None:
-        if self.mode == "wire" and self.wire_start_pin is not None:
-            self._mouse_pos = (float(event.x), float(event.y))
+        if self.mode == "wire":
+            self._snap_target = resolve_wire_snap_target(
+                float(event.x), float(event.y), self.circuit, grid_size=GRID_SIZE
+            )
+            self.redraw()
+
+    def _on_mouse_leave(self, _event: tk.Event) -> None:
+        if self._snap_target is not None:
+            self._snap_target = None
             self.redraw()
 
     def _handle_place_click(self, x: float, y: float) -> None:
         if not self.place_component_key:
             return
 
-        grid_x = max(2, round(x / GRID_SIZE))
-        grid_y = max(2, round(y / GRID_SIZE))
+        grid_x, grid_y = snap_pixel_to_grid(x, y, grid_size=GRID_SIZE, min_grid=2)
 
         blocker = self._is_grid_cell_occupied(grid_x, grid_y)
         if blocker is not None:
@@ -358,6 +438,7 @@ class CircuitCanvas(tk.Canvas):
         comp = create_default_component(self.place_component_key, grid_x, grid_y)
         self.circuit.add_component(comp)
         self.selected_component_id = comp.component_id
+        self.selected_wire_id = None
         self.redraw()
         self._on_selection_change(comp)
         self._on_circuit_change(f"Place {comp.component_id}")
@@ -367,64 +448,126 @@ class CircuitCanvas(tk.Canvas):
 
     def _handle_select_click(self, x: float, y: float) -> None:
         hit_comp = self._find_component_at(x, y)
-        self.selected_component_id = hit_comp.component_id if hit_comp else None
-
         if hit_comp is not None:
+            self.selected_component_id = hit_comp.component_id
+            self.selected_wire_id = None
             self._drag_comp_id = hit_comp.component_id
             self._drag_start_px = (x, y)
             self._drag_origin_grid = (hit_comp.grid_x, hit_comp.grid_y)
             self._is_dragging = False
             self._drag_blocked = False
-        else:
-            self._clear_drag_state()
-
-        self.redraw()
-        self._on_selection_change(hit_comp)
-        if hit_comp:
+            self.redraw()
+            self._on_selection_change(hit_comp)
+            if self._on_wire_selected:
+                self._on_wire_selected(None)
             self._on_status_message(
                 f"Selected {hit_comp.component_id} ({hit_comp.properties_summary()}). Drag to move."
+            )
+            return
+
+        self._clear_drag_state()
+        self.selected_component_id = None
+        hit_wire = self._find_wire_at(x, y)
+        self.selected_wire_id = hit_wire.wire_id if hit_wire else None
+        self.redraw()
+        self._on_selection_change(None)
+        if self._on_wire_selected:
+            self._on_wire_selected(hit_wire)
+
+        if hit_wire is not None:
+            self._on_status_message(
+                f"Selected wire {hit_wire.wire_id} ({hit_wire.start_component_id}.{hit_wire.start_terminal} "
+                f"-> {hit_wire.end_component_id}.{hit_wire.end_terminal}). Pick a wire colour to recolour or press Delete."
             )
         else:
             self._on_status_message("Selection cleared.")
 
     def _handle_wire_click(self, x: float, y: float) -> None:
-        pin = self._find_terminal_at(x, y)
-        if pin is None:
-            if self.wire_start_pin is not None:
-                self._on_status_message(
-                    "Click a destination terminal circle (or press Esc / Right-Click to cancel)."
-                )
-            else:
-                self._on_status_message(
-                    "Click directly on a component terminal circle to start a wire."
-                )
-            return
+        target = resolve_wire_snap_target(x, y, self.circuit, grid_size=GRID_SIZE)
+        self._snap_target = target
 
+        # Starting a new wire: must snap to a component terminal.
         if self.wire_start_pin is None:
-            self.wire_start_pin = pin
+            if target.kind != "terminal" or target.terminal is None:
+                self._on_status_message(
+                    "Start a wire by clicking a component terminal (orange snap ring)."
+                )
+                self.redraw()
+                return
+
+            self.wire_start_pin = target.terminal
+            self.wire_waypoints.clear()
             self.redraw()
             self._on_status_message(
-                f"Wire started at {pin[0]}.{pin[1]}. Click a second terminal to connect."
+                f"Wire started at {target.terminal[0]}.{target.terminal[1]}. "
+                f"Click grid points to add bends, or click another terminal to finish."
             )
             return
 
-        start_comp, start_term = self.wire_start_pin
-        end_comp, end_term = pin
-        self.wire_start_pin = None
-        self._mouse_pos = None
+        # Finishing the wire on a second component terminal.
+        if target.kind == "terminal" and target.terminal is not None:
+            start_comp, start_term = self.wire_start_pin
+            end_comp, end_term = target.terminal
 
-        try:
-            wire = self.circuit.connect(start_comp, start_term, end_comp, end_term)
-        except ValueError as exc:
+            if (start_comp, start_term) == (end_comp, end_term):
+                self._on_status_message(
+                    f"Cannot connect {start_comp}.{start_term} to itself. "
+                    f"Click another terminal or press Esc to cancel."
+                )
+                return
+
+            # Strip any redundant waypoints identical to the start or end terminal grid cell.
+            start_grid = self._get_pin_grid_coords(self.wire_start_pin)
+            end_grid = (target.grid_x, target.grid_y)
+            trimmed = [
+                pt
+                for pt in self.wire_waypoints
+                if pt != start_grid and pt != end_grid
+            ]
+
+            self.wire_start_pin = None
+            self.wire_waypoints.clear()
+
+            try:
+                wire = self.circuit.connect(
+                    start_comp,
+                    start_term,
+                    end_comp,
+                    end_term,
+                    color=self.active_wire_color,
+                    waypoints=trimmed,
+                )
+            except ValueError as exc:
+                self.redraw()
+                self._on_status_message(f"Wire rejected: {exc}")
+                return
+
             self.redraw()
-            self._on_status_message(f"Wire rejected: {exc}")
+            self._on_selection_change(self.get_selected_component())
+            self._on_circuit_change(f"Wire {wire.wire_id}")
+            self._on_status_message(
+                f"Connected {start_comp}.{start_term} to {end_comp}.{end_term} ({wire.wire_id})."
+            )
             return
 
+        # Adding a grid-anchored waypoint bend mid-wire.
+        bend = (target.grid_x, target.grid_y)
+        last_anchor = (
+            self.wire_waypoints[-1]
+            if self.wire_waypoints
+            else self._get_pin_grid_coords(self.wire_start_pin)
+        )
+        if bend == last_anchor:
+            self._on_status_message(
+                "Pick a different grid point to add a bend (zero-length segment skipped)."
+            )
+            return
+
+        self.wire_waypoints.append(bend)
         self.redraw()
-        self._on_selection_change(self.get_selected_component())
-        self._on_circuit_change(f"Wire {wire.wire_id}")
         self._on_status_message(
-            f"Connected {start_comp}.{start_term} to {end_comp}.{end_term} ({wire.wire_id})."
+            f"Added bend at grid {bend}. Click another grid point, click a target terminal, "
+            f"BackSpace to undo bend, or Esc to cancel."
         )
 
     def _handle_delete_click(self, x: float, y: float) -> None:
@@ -434,6 +577,8 @@ class CircuitCanvas(tk.Canvas):
             self.circuit.remove_component(comp_id)
             if self.selected_component_id == comp_id:
                 self.selected_component_id = None
+            if self.selected_wire_id not in self.circuit.wires:
+                self.selected_wire_id = None
             self.redraw()
             self._on_selection_change(self.get_selected_component())
             self._on_circuit_change(f"Delete {comp_id}")
@@ -444,6 +589,8 @@ class CircuitCanvas(tk.Canvas):
         if hit_wire is not None:
             wire_id = hit_wire.wire_id
             self.circuit.remove_wire(wire_id)
+            if self.selected_wire_id == wire_id:
+                self.selected_wire_id = None
             self.redraw()
             self._on_selection_change(self.get_selected_component())
             self._on_circuit_change(f"Delete {wire_id}")
@@ -455,9 +602,13 @@ class CircuitCanvas(tk.Canvas):
     def _handle_probe_node_click(self, x: float, y: float) -> None:
         node_id: str | None = None
 
-        pin = self._find_terminal_at(x, y, radius=18.0)
-        if pin is not None:
-            node_id = self.circuit.get_terminal(pin[0], pin[1]).node_id
+        target = resolve_wire_snap_target(
+            x, y, self.circuit, grid_size=GRID_SIZE, terminal_radius=18.0
+        )
+        if target.kind == "terminal" and target.terminal is not None:
+            node_id = self.circuit.get_terminal(
+                target.terminal[0], target.terminal[1]
+            ).node_id
         else:
             hit_wire = self._find_wire_at(x, y, tolerance=10.0)
             if hit_wire is not None:
@@ -491,20 +642,6 @@ class CircuitCanvas(tk.Canvas):
     # Pure-Math Hit Testing
     # ------------------------------------------------------------------
 
-    def _find_terminal_at(
-        self, x: float, y: float, radius: float = 14.0
-    ) -> tuple[str, str] | None:
-        best_pin: tuple[str, str] | None = None
-        best_dist = radius
-
-        for comp in self.circuit.components.values():
-            for term_name, (px, py) in get_terminal_pixel_positions(comp).items():
-                dist = math.hypot(x - px, y - py)
-                if dist <= best_dist:
-                    best_dist = dist
-                    best_pin = (comp.component_id, term_name)
-        return best_pin
-
     def _find_component_at(self, x: float, y: float) -> Component | None:
         for comp in reversed(list(self.circuit.components.values())):
             cx = comp.grid_x * GRID_SIZE
@@ -520,24 +657,13 @@ class CircuitCanvas(tk.Canvas):
                     return comp
         return None
 
-    def _wire_polyline(self, wire: Wire) -> list[tuple[float, float]]:
-        """Compute clean orthogonal (L-bend) screen coordinates for a wire."""
-        start_comp = self.circuit.components[wire.start_component_id]
-        end_comp = self.circuit.components[wire.end_component_id]
-        x1, y1 = get_terminal_pixel_positions(start_comp)[wire.start_terminal]
-        x2, y2 = get_terminal_pixel_positions(end_comp)[wire.end_terminal]
-
-        if x1 == x2 or y1 == y2:
-            return [(x1, y1), (x2, y2)]
-        return [(x1, y1), (x2, y1), (x2, y2)]
-
     def _find_wire_at(self, x: float, y: float, tolerance: float = 8.0) -> Wire | None:
         for wire in self.circuit.wires.values():
-            pts = self._wire_polyline(wire)
+            pts = wire_polyline_pixels(self.circuit, wire, grid_size=GRID_SIZE)
             for idx in range(len(pts) - 1):
                 x1, y1 = pts[idx]
                 x2, y2 = pts[idx + 1]
-                if _point_to_segment_distance(x, y, x1, y1, x2, y2) <= tolerance:
+                if point_to_segment_distance(x, y, x1, y1, x2, y2) <= tolerance:
                     return wire
         return None
 
@@ -557,7 +683,7 @@ class CircuitCanvas(tk.Canvas):
     # ------------------------------------------------------------------
 
     def redraw(self) -> None:
-        """Clear and redraw grid, wires, components, simulation overlays, and probes."""
+        """Clear and redraw grid, wires, preview, components, snap cues, and overlays."""
         self.delete("all")
         self._draw_grid()
         self._draw_wires()
@@ -571,6 +697,7 @@ class CircuitCanvas(tk.Canvas):
                 active_pin=self.wire_start_pin,
             )
 
+        self._draw_snap_cue()
         self._draw_drag_conflict_overlay()
         self._draw_simulation_overlays()
         self._draw_probe_markers()
@@ -591,43 +718,145 @@ class CircuitCanvas(tk.Canvas):
 
     def _draw_wires(self) -> None:
         for wire in self.circuit.wires.values():
-            pts = self._wire_polyline(wire)
-            start_node = self.circuit.get_terminal(
-                wire.start_component_id, wire.start_terminal
-            ).node_id
-            color = WIRE_GND_COLOR if start_node == "GND" else WIRE_COLOR
-
+            pts = wire_polyline_pixels(self.circuit, wire, grid_size=GRID_SIZE)
             flat_coords: list[float] = []
             for px, py in pts:
                 flat_coords.extend((px, py))
+
+            is_selected = wire.wire_id == self.selected_wire_id
+            if is_selected:
+                self.create_line(
+                    *flat_coords,
+                    fill=WIRE_SELECTED_HALO,
+                    width=6,
+                    capstyle=tk.ROUND,
+                    joinstyle=tk.ROUND,
+                )
+
             self.create_line(
                 *flat_coords,
-                fill=color,
-                width=2,
+                fill=wire.color,
+                width=2.5 if not is_selected else 3,
                 capstyle=tk.ROUND,
                 joinstyle=tk.ROUND,
             )
 
+            # Show subtle bend anchor dots on manually routed waypoints when selected.
+            if is_selected:
+                for gx, gy in wire.waypoints:
+                    wx, wy = gx * GRID_SIZE, gy * GRID_SIZE
+                    self.create_oval(
+                        wx - 3,
+                        wy - 3,
+                        wx + 3,
+                        wy + 3,
+                        fill=WIRE_SELECTED_HALO,
+                        outline="#0f172a",
+                        width=1,
+                    )
+
     def _draw_wire_preview(self) -> None:
-        if self.wire_start_pin is None or self._mouse_pos is None:
+        if self.wire_start_pin is None:
             return
         comp_id, term_name = self.wire_start_pin
         comp = self.circuit.components.get(comp_id)
         if comp is None:
             return
-        x1, y1 = get_terminal_pixel_positions(comp)[term_name]
-        x2, y2 = self._mouse_pos
-        self.create_line(
-            x1,
-            y1,
-            x2,
-            y1,
-            x2,
-            y2,
-            fill=WIRE_PREVIEW_COLOR,
-            width=2,
-            dash=(5, 4),
-        )
+
+        start_px = get_terminal_pixel_positions(comp)[term_name]
+
+        # Solid preview of already-placed grid waypoints.
+        if self.wire_waypoints:
+            last_gx, last_gy = self.wire_waypoints[-1]
+            committed_pts = build_orthogonal_route(
+                start_px,
+                self.wire_waypoints[:-1],
+                (float(last_gx * GRID_SIZE), float(last_gy * GRID_SIZE)),
+                grid_size=GRID_SIZE,
+            )
+            flat_committed: list[float] = []
+            for px, py in committed_pts:
+                flat_committed.extend((px, py))
+            if len(flat_committed) >= 4:
+                self.create_line(
+                    *flat_committed,
+                    fill=self.active_wire_color,
+                    width=2.5,
+                    capstyle=tk.ROUND,
+                    joinstyle=tk.ROUND,
+                )
+            for gx, gy in self.wire_waypoints:
+                wx, wy = gx * GRID_SIZE, gy * GRID_SIZE
+                self.create_oval(
+                    wx - 3,
+                    wy - 3,
+                    wx + 3,
+                    wy + 3,
+                    fill=self.active_wire_color,
+                    outline="#0f172a",
+                    width=1,
+                )
+            tail_start = (float(last_gx * GRID_SIZE), float(last_gy * GRID_SIZE))
+        else:
+            tail_start = start_px
+
+        # Dashed preview segment from last anchor to current snapped cursor target.
+        if self._snap_target is not None:
+            tail_end = (self._snap_target.pixel_x, self._snap_target.pixel_y)
+            tail_pts = build_orthogonal_route(
+                tail_start, (), tail_end, grid_size=GRID_SIZE
+            )
+            flat_tail: list[float] = []
+            for px, py in tail_pts:
+                flat_tail.extend((px, py))
+            if len(flat_tail) >= 4:
+                self.create_line(
+                    *flat_tail,
+                    fill=self.active_wire_color,
+                    width=2,
+                    dash=(5, 4),
+                    capstyle=tk.ROUND,
+                )
+
+    def _draw_snap_cue(self) -> None:
+        """Draw a visual snap indicator under the cursor while in Wire mode."""
+        if self.mode != "wire" or self._snap_target is None:
+            return
+
+        px = self._snap_target.pixel_x
+        py = self._snap_target.pixel_y
+
+        if self._snap_target.kind == "terminal" and self._snap_target.terminal:
+            self.create_oval(
+                px - 10,
+                py - 10,
+                px + 10,
+                py + 10,
+                outline=SNAP_TERMINAL_COLOR,
+                width=2,
+            )
+            pin_label = f"{self._snap_target.terminal[0]}.{self._snap_target.terminal[1]}"
+            self.create_text(
+                px + 13,
+                py - 12,
+                text=pin_label,
+                fill=SNAP_TERMINAL_COLOR,
+                font=("TkDefaultFont", 8, "bold"),
+                anchor="w",
+            )
+        else:
+            # Highlighted grid-point crosshair + small dot.
+            self.create_oval(
+                px - 4,
+                py - 4,
+                px + 4,
+                py + 4,
+                outline=SNAP_GRID_COLOR,
+                fill="#0f172a",
+                width=2,
+            )
+            self.create_line(px - 8, py, px + 8, py, fill=SNAP_GRID_COLOR, width=1)
+            self.create_line(px, py - 8, px, py + 8, fill=SNAP_GRID_COLOR, width=1)
 
     def _draw_drag_conflict_overlay(self) -> None:
         """Highlight an invalid occupied drop cell in red while dragging."""
@@ -659,7 +888,6 @@ class CircuitCanvas(tk.Canvas):
         if self.sim_result is None or not self.sim_result.converged:
             return
 
-        # Draw compact voltage tags on non-ground electrical nodes.
         for node_id, voltage in self.sim_result.node_voltages.items():
             if node_id == "GND":
                 continue
@@ -686,7 +914,6 @@ class CircuitCanvas(tk.Canvas):
                 anchor="w",
             )
 
-        # Highlight overcurrent alerts directly above affected LEDs.
         for comp in self.circuit.components.values():
             if isinstance(comp, LED) and comp.state == "OVERCURRENT":
                 cx = comp.grid_x * GRID_SIZE

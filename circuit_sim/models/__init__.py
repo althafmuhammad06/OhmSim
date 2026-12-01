@@ -12,13 +12,14 @@ from circuit_sim.models.components import (
     Resistor,
     Switch,
 )
-from circuit_sim.models.node import Node, Terminal, Wire
+from circuit_sim.models.node import DEFAULT_WIRE_COLOR, Node, Terminal, Wire
 
 __all__ = [
     "Capacitor",
     "Circuit",
     "Component",
     "DCVoltageSource",
+    "DEFAULT_WIRE_COLOR",
     "Diode",
     "Ground",
     "Inductor",
