@@ -14,10 +14,11 @@ from circuit_sim.gui.grid import (
     wire_polyline_pixels,
 )
 from circuit_sim.gui.symbols import (
-    GRID_SIZE,
     draw_component,
     get_terminal_pixel_positions,
+    get_terminal_world_positions,
 )
+from circuit_sim.gui.viewport import Viewport
 from circuit_sim.models import (
     Capacitor,
     Circuit,
@@ -39,6 +40,7 @@ WIRE_SELECTED_HALO = "#facc15"
 SNAP_TERMINAL_COLOR = "#f97316"
 SNAP_GRID_COLOR = "#38bdf8"
 DRAG_THRESHOLD_PX: float = 6.0
+ZOOM_STEP_FACTOR: float = 1.12
 
 
 def create_default_component(comp_key: str, grid_x: int, grid_y: int) -> Component:
@@ -63,7 +65,7 @@ def create_default_component(comp_key: str, grid_x: int, grid_y: int) -> Compone
 
 
 class CircuitCanvas(tk.Canvas):
-    """2D schematic workspace supporting place, select, move, waypoint wiring, and probes."""
+    """2D schematic workspace with pan/zoom, move, waypoint wiring, and probes."""
 
     def __init__(
         self,
@@ -76,6 +78,7 @@ class CircuitCanvas(tk.Canvas):
         on_probe_picked: Callable[[str, str], None] | None = None,
         on_canvas_interact: Callable[[], None] | None = None,
         on_wire_selected: Callable[[Wire | None], None] | None = None,
+        on_viewport_change: Callable[[int], None] | None = None,
     ) -> None:
         super().__init__(
             master,
@@ -84,6 +87,8 @@ class CircuitCanvas(tk.Canvas):
             cursor="arrow",
         )
         self.circuit: Circuit = circuit
+        self.viewport: Viewport = Viewport()
+
         self._on_selection_change = on_selection_change
         self._on_circuit_change = on_circuit_change
         self._on_status_message = on_status_message
@@ -91,6 +96,7 @@ class CircuitCanvas(tk.Canvas):
         self._on_probe_picked = on_probe_picked
         self._on_canvas_interact = on_canvas_interact
         self._on_wire_selected = on_wire_selected
+        self._on_viewport_change = on_viewport_change
 
         # Modes: "select", "place", "wire", "delete", "probe_node", "probe_component"
         self.mode: str = "select"
@@ -112,9 +118,15 @@ class CircuitCanvas(tk.Canvas):
         self._is_dragging: bool = False
         self._drag_blocked: bool = False
 
+        # Panning state (Middle-drag or Space + Left-drag).
+        self._space_pan_armed: bool = False
+        self._is_panning: bool = False
+        self._pan_last_px: tuple[float, float] = (0.0, 0.0)
+
         self.sim_result: SimulationResult | None = None
         self.probe_markers: dict[str, str] = {}
 
+        # Primary tool & editing events.
         self.bind("<Button-1>", self._on_left_click)
         self.bind("<B1-Motion>", self._on_left_drag)
         self.bind("<ButtonRelease-1>", self._on_left_release)
@@ -123,6 +135,25 @@ class CircuitCanvas(tk.Canvas):
         self.bind("<Motion>", self._on_mouse_move)
         self.bind("<Leave>", self._on_mouse_leave)
         self.bind("<Configure>", lambda _e: self.redraw())
+
+        # Pan & Zoom events (Linux Button-4/5 + cross-platform MouseWheel + Middle drag).
+        self.bind("<ButtonPress-2>", self._on_pan_start)
+        self.bind("<B2-Motion>", self._on_pan_move)
+        self.bind("<ButtonRelease-2>", self._on_pan_end)
+        self.bind("<Button-4>", lambda e: self._handle_zoom(ZOOM_STEP_FACTOR, e))
+        self.bind("<Button-5>", lambda e: self._handle_zoom(1.0 / ZOOM_STEP_FACTOR, e))
+        self.bind("<MouseWheel>", self._on_mouse_wheel)
+
+    def _mode_cursor(self) -> str:
+        cursors = {
+            "select": "arrow",
+            "place": "crosshair",
+            "wire": "tcross",
+            "delete": "X_cursor",
+            "probe_node": "target",
+            "probe_component": "target",
+        }
+        return cursors.get(self.mode, "arrow")
 
     def set_mode(
         self,
@@ -144,16 +175,26 @@ class CircuitCanvas(tk.Canvas):
         if mode != "select":
             self.selected_wire_id = None
 
-        cursors = {
-            "select": "arrow",
-            "place": "crosshair",
-            "wire": "tcross",
-            "delete": "X_cursor",
-            "probe_node": "target",
-            "probe_component": "target",
-        }
-        self.configure(cursor=cursors.get(mode, "arrow"))
+        if not self._is_panning:
+            self.configure(
+                cursor="hand2" if self._space_pan_armed else self._mode_cursor()
+            )
         self.redraw()
+
+    def set_space_pan_armed(self, armed: bool) -> None:
+        """Arm or disarm touchpad-friendly Space + Left-drag panning."""
+        self._space_pan_armed = armed
+        if not self._is_panning and not self._is_dragging:
+            self.configure(cursor="hand2" if armed else self._mode_cursor())
+
+    def reset_view(self) -> None:
+        """Reset camera pan and zoom back to 100% at the origin."""
+        self.viewport.reset()
+        self._snap_target = None
+        self.redraw()
+        if self._on_viewport_change:
+            self._on_viewport_change(self.viewport.zoom_percent)
+        self._on_status_message("View reset to 100%.")
 
     def set_active_wire_color(self, hex_color: str) -> None:
         """Set the colour used for newly drawn wires."""
@@ -267,8 +308,10 @@ class CircuitCanvas(tk.Canvas):
         self._drag_comp_id = None
         self._is_dragging = False
         self._drag_blocked = False
-        if self.mode == "select":
-            self.configure(cursor="arrow")
+        if not self._is_panning:
+            self.configure(
+                cursor="hand2" if self._space_pan_armed else self._mode_cursor()
+            )
 
     def _revert_active_drag(self) -> None:
         """Restore a dragged component back to its starting grid position."""
@@ -290,12 +333,71 @@ class CircuitCanvas(tk.Canvas):
         return None
 
     def _get_pin_grid_coords(self, pin: tuple[str, str]) -> tuple[int, int] | None:
-        """Return the integer grid coordinates of a component terminal."""
+        """Return the integer world grid coordinates of a component terminal."""
         comp = self.circuit.components.get(pin[0])
         if comp is None:
             return None
-        px, py = get_terminal_pixel_positions(comp)[pin[1]]
-        return (round(px / GRID_SIZE), round(py / GRID_SIZE))
+        wx, wy = get_terminal_world_positions(comp)[pin[1]]
+        return (round(wx), round(wy))
+
+    # ------------------------------------------------------------------
+    # Pan & Zoom Handlers
+    # ------------------------------------------------------------------
+
+    def _on_mouse_wheel(self, event: tk.Event) -> None:
+        if event.delta == 0:
+            return
+        factor = ZOOM_STEP_FACTOR if event.delta > 0 else (1.0 / ZOOM_STEP_FACTOR)
+        self._handle_zoom(factor, event)
+
+    def _handle_zoom(self, factor: float, event: tk.Event) -> None:
+        if self._on_canvas_interact:
+            self._on_canvas_interact()
+
+        changed = self.viewport.zoom_at(factor, float(event.x), float(event.y))
+        if not changed:
+            return
+
+        if self.mode == "wire":
+            self._snap_target = resolve_wire_snap_target(
+                float(event.x),
+                float(event.y),
+                self.circuit,
+                viewport=self.viewport,
+                min_grid=None,
+            )
+        self.redraw()
+        if self._on_viewport_change:
+            self._on_viewport_change(self.viewport.zoom_percent)
+
+    def _on_pan_start(self, event: tk.Event) -> None:
+        if self._on_canvas_interact:
+            self._on_canvas_interact()
+        self._is_panning = True
+        self._pan_last_px = (float(event.x), float(event.y))
+        self.configure(cursor="fleur")
+
+    def _on_pan_move(self, event: tk.Event) -> None:
+        if not self._is_panning:
+            return
+        x, y = float(event.x), float(event.y)
+        dx = x - self._pan_last_px[0]
+        dy = y - self._pan_last_px[1]
+        self._pan_last_px = (x, y)
+        self.viewport.pan_by(dx, dy)
+        if self.mode == "wire":
+            self._snap_target = resolve_wire_snap_target(
+                x, y, self.circuit, viewport=self.viewport, min_grid=None
+            )
+        self.redraw()
+
+    def _on_pan_end(self, _event: tk.Event) -> None:
+        if not self._is_panning:
+            return
+        self._is_panning = False
+        self.configure(
+            cursor="hand2" if self._space_pan_armed else self._mode_cursor()
+        )
 
     # ------------------------------------------------------------------
     # Mouse Event Handlers
@@ -304,6 +406,10 @@ class CircuitCanvas(tk.Canvas):
     def _on_left_click(self, event: tk.Event) -> None:
         if self._on_canvas_interact:
             self._on_canvas_interact()
+
+        if self._space_pan_armed:
+            self._on_pan_start(event)
+            return
 
         x, y = float(event.x), float(event.y)
 
@@ -321,7 +427,11 @@ class CircuitCanvas(tk.Canvas):
             self._handle_select_click(x, y)
 
     def _on_left_drag(self, event: tk.Event) -> None:
-        """Drag the selected component across snapped grid cells in Select mode."""
+        """Pan when Space-panning is active, or drag the selected component in Select mode."""
+        if self._is_panning:
+            self._on_pan_move(event)
+            return
+
         if self.mode != "select" or self._drag_comp_id is None:
             return
 
@@ -340,7 +450,9 @@ class CircuitCanvas(tk.Canvas):
             self._is_dragging = True
             self.configure(cursor="fleur")
 
-        target_gx, target_gy = snap_pixel_to_grid(x, y, grid_size=GRID_SIZE, min_grid=2)
+        target_gx, target_gy = snap_pixel_to_grid(
+            x, y, viewport=self.viewport, min_grid=None
+        )
         if target_gx == comp.grid_x and target_gy == comp.grid_y:
             return
 
@@ -361,8 +473,12 @@ class CircuitCanvas(tk.Canvas):
                 f"Moving {comp.component_id} -> grid ({target_gx}, {target_gy})..."
             )
 
-    def _on_left_release(self, _event: tk.Event) -> None:
-        """Finalize or revert a component drag move on mouse release."""
+    def _on_left_release(self, event: tk.Event) -> None:
+        """Finish Space-panning or finalize/revert a component drag move."""
+        if self._is_panning:
+            self._on_pan_end(event)
+            return
+
         if self.mode != "select" or self._drag_comp_id is None:
             return
 
@@ -393,7 +509,7 @@ class CircuitCanvas(tk.Canvas):
 
     def _on_double_click(self, event: tk.Event) -> None:
         """Toggle a Switch immediately when double-clicked in Select mode."""
-        if self.mode != "select":
+        if self.mode != "select" or self._space_pan_armed:
             return
         self._revert_active_drag()
         hit_comp = self._find_component_at(float(event.x), float(event.y))
@@ -411,9 +527,13 @@ class CircuitCanvas(tk.Canvas):
         self.cancel_active_action()
 
     def _on_mouse_move(self, event: tk.Event) -> None:
-        if self.mode == "wire":
+        if self.mode == "wire" and not self._is_panning:
             self._snap_target = resolve_wire_snap_target(
-                float(event.x), float(event.y), self.circuit, grid_size=GRID_SIZE
+                float(event.x),
+                float(event.y),
+                self.circuit,
+                viewport=self.viewport,
+                min_grid=None,
             )
             self.redraw()
 
@@ -426,7 +546,9 @@ class CircuitCanvas(tk.Canvas):
         if not self.place_component_key:
             return
 
-        grid_x, grid_y = snap_pixel_to_grid(x, y, grid_size=GRID_SIZE, min_grid=2)
+        grid_x, grid_y = snap_pixel_to_grid(
+            x, y, viewport=self.viewport, min_grid=None
+        )
 
         blocker = self._is_grid_cell_occupied(grid_x, grid_y)
         if blocker is not None:
@@ -483,10 +605,11 @@ class CircuitCanvas(tk.Canvas):
             self._on_status_message("Selection cleared.")
 
     def _handle_wire_click(self, x: float, y: float) -> None:
-        target = resolve_wire_snap_target(x, y, self.circuit, grid_size=GRID_SIZE)
+        target = resolve_wire_snap_target(
+            x, y, self.circuit, viewport=self.viewport, min_grid=None
+        )
         self._snap_target = target
 
-        # Starting a new wire: must snap to a component terminal.
         if self.wire_start_pin is None:
             if target.kind != "terminal" or target.terminal is None:
                 self._on_status_message(
@@ -504,7 +627,6 @@ class CircuitCanvas(tk.Canvas):
             )
             return
 
-        # Finishing the wire on a second component terminal.
         if target.kind == "terminal" and target.terminal is not None:
             start_comp, start_term = self.wire_start_pin
             end_comp, end_term = target.terminal
@@ -516,7 +638,6 @@ class CircuitCanvas(tk.Canvas):
                 )
                 return
 
-            # Strip any redundant waypoints identical to the start or end terminal grid cell.
             start_grid = self._get_pin_grid_coords(self.wire_start_pin)
             end_grid = (target.grid_x, target.grid_y)
             trimmed = [
@@ -550,7 +671,6 @@ class CircuitCanvas(tk.Canvas):
             )
             return
 
-        # Adding a grid-anchored waypoint bend mid-wire.
         bend = (target.grid_x, target.grid_y)
         last_anchor = (
             self.wire_waypoints[-1]
@@ -603,7 +723,12 @@ class CircuitCanvas(tk.Canvas):
         node_id: str | None = None
 
         target = resolve_wire_snap_target(
-            x, y, self.circuit, grid_size=GRID_SIZE, terminal_radius=18.0
+            x,
+            y,
+            self.circuit,
+            terminal_radius=18.0,
+            viewport=self.viewport,
+            min_grid=None,
         )
         if target.kind == "terminal" and target.terminal is not None:
             node_id = self.circuit.get_terminal(
@@ -639,36 +764,40 @@ class CircuitCanvas(tk.Canvas):
             self._on_probe_picked(role, hit_comp.component_id)
 
     # ------------------------------------------------------------------
-    # Pure-Math Hit Testing
+    # Viewport-Aware Pure-Math Hit Testing
     # ------------------------------------------------------------------
 
-    def _find_component_at(self, x: float, y: float) -> Component | None:
+    def _find_component_at(self, screen_x: float, screen_y: float) -> Component | None:
+        wx, wy = self.viewport.screen_to_world(screen_x, screen_y)
         for comp in reversed(list(self.circuit.components.values())):
-            cx = comp.grid_x * GRID_SIZE
-            cy = comp.grid_y * GRID_SIZE
             if isinstance(comp, Ground):
-                if abs(x - cx) <= 26 and -34 <= (y - cy) <= 24:
+                if abs(wx - comp.grid_x) <= 0.9 and -1.15 <= (wy - comp.grid_y) <= 0.85:
                     return comp
             else:
                 is_vertical = comp.rotation in (90, 270)
-                half_w = 24 if is_vertical else 58
-                half_h = 58 if is_vertical else 24
-                if abs(x - cx) <= half_w and abs(y - cy) <= half_h:
+                half_w = 0.85 if is_vertical else 1.95
+                half_h = 1.95 if is_vertical else 0.85
+                if abs(wx - comp.grid_x) <= half_w and abs(wy - comp.grid_y) <= half_h:
                     return comp
         return None
 
-    def _find_wire_at(self, x: float, y: float, tolerance: float = 8.0) -> Wire | None:
+    def _find_wire_at(
+        self, screen_x: float, screen_y: float, tolerance: float = 8.0
+    ) -> Wire | None:
         for wire in self.circuit.wires.values():
-            pts = wire_polyline_pixels(self.circuit, wire, grid_size=GRID_SIZE)
+            pts = wire_polyline_pixels(self.circuit, wire, viewport=self.viewport)
             for idx in range(len(pts) - 1):
                 x1, y1 = pts[idx]
                 x2, y2 = pts[idx + 1]
-                if point_to_segment_distance(x, y, x1, y1, x2, y2) <= tolerance:
+                if (
+                    point_to_segment_distance(screen_x, screen_y, x1, y1, x2, y2)
+                    <= tolerance
+                ):
                     return wire
         return None
 
     def _get_node_anchor(self, node_id: str) -> tuple[float, float] | None:
-        """Return a representative pixel coordinate for drawing a badge on node_id."""
+        """Return a representative screen pixel coordinate for drawing a badge on node_id."""
         node = self.circuit.nodes.get(node_id)
         if node is None or not node.terminals:
             return None
@@ -676,7 +805,7 @@ class CircuitCanvas(tk.Canvas):
         comp = self.circuit.components.get(term.component_id)
         if comp is None:
             return None
-        return get_terminal_pixel_positions(comp).get(term.name)
+        return get_terminal_pixel_positions(comp, self.viewport).get(term.name)
 
     # ------------------------------------------------------------------
     # Rendering
@@ -695,6 +824,7 @@ class CircuitCanvas(tk.Canvas):
                 comp,
                 is_selected=(comp.component_id == self.selected_component_id),
                 active_pin=self.wire_start_pin,
+                viewport=self.viewport,
             )
 
         self._draw_snap_cue()
@@ -705,20 +835,32 @@ class CircuitCanvas(tk.Canvas):
     def _draw_grid(self) -> None:
         width = max(self.winfo_width(), 900)
         height = max(self.winfo_height(), 600)
-        for gx in range(GRID_SIZE, width, GRID_SIZE):
-            for gy in range(GRID_SIZE, height, GRID_SIZE):
-                self.create_oval(
-                    gx - 1,
-                    gy - 1,
-                    gx + 1,
-                    gy + 1,
-                    fill=GRID_DOT_COLOR,
-                    outline="",
-                )
+        min_gx, max_gx, min_gy, max_gy = self.viewport.visible_grid_bounds(
+            float(width), float(height)
+        )
+        # Skip every other dot only if zoomed far out so rendering stays fast and crisp.
+        stride = 2 if self.viewport.effective_grid_size < 16.0 else 1
+        start_gx = min_gx - (min_gx % stride)
+        start_gy = min_gy - (min_gy % stride)
+        dot_r = 1.0 if self.viewport.zoom < 1.4 else 1.5
+
+        for gx in range(start_gx, max_gx + 1, stride):
+            for gy in range(start_gy, max_gy + 1, stride):
+                sx, sy = self.viewport.world_to_screen(gx, gy)
+                if 0 <= sx <= width and 0 <= sy <= height:
+                    self.create_oval(
+                        sx - dot_r,
+                        sy - dot_r,
+                        sx + dot_r,
+                        sy + dot_r,
+                        fill=GRID_DOT_COLOR,
+                        outline="",
+                    )
 
     def _draw_wires(self) -> None:
+        zoom = self.viewport.zoom
         for wire in self.circuit.wires.values():
-            pts = wire_polyline_pixels(self.circuit, wire, grid_size=GRID_SIZE)
+            pts = wire_polyline_pixels(self.circuit, wire, viewport=self.viewport)
             flat_coords: list[float] = []
             for px, py in pts:
                 flat_coords.extend((px, py))
@@ -728,7 +870,7 @@ class CircuitCanvas(tk.Canvas):
                 self.create_line(
                     *flat_coords,
                     fill=WIRE_SELECTED_HALO,
-                    width=6,
+                    width=max(4.0, 6.0 * zoom),
                     capstyle=tk.ROUND,
                     joinstyle=tk.ROUND,
                 )
@@ -736,20 +878,20 @@ class CircuitCanvas(tk.Canvas):
             self.create_line(
                 *flat_coords,
                 fill=wire.color,
-                width=2.5 if not is_selected else 3,
+                width=max(1.5, (3.0 if is_selected else 2.5) * zoom),
                 capstyle=tk.ROUND,
                 joinstyle=tk.ROUND,
             )
 
-            # Show subtle bend anchor dots on manually routed waypoints when selected.
             if is_selected:
+                r = max(2.5, 3.0 * zoom)
                 for gx, gy in wire.waypoints:
-                    wx, wy = gx * GRID_SIZE, gy * GRID_SIZE
+                    wx, wy = self.viewport.world_to_screen(gx, gy)
                     self.create_oval(
-                        wx - 3,
-                        wy - 3,
-                        wx + 3,
-                        wy + 3,
+                        wx - r,
+                        wy - r,
+                        wx + r,
+                        wy + r,
                         fill=WIRE_SELECTED_HALO,
                         outline="#0f172a",
                         width=1,
@@ -763,16 +905,17 @@ class CircuitCanvas(tk.Canvas):
         if comp is None:
             return
 
-        start_px = get_terminal_pixel_positions(comp)[term_name]
+        zoom = self.viewport.zoom
+        start_px = get_terminal_pixel_positions(comp, self.viewport)[term_name]
 
-        # Solid preview of already-placed grid waypoints.
         if self.wire_waypoints:
             last_gx, last_gy = self.wire_waypoints[-1]
+            last_px = self.viewport.world_to_screen(last_gx, last_gy)
             committed_pts = build_orthogonal_route(
                 start_px,
                 self.wire_waypoints[:-1],
-                (float(last_gx * GRID_SIZE), float(last_gy * GRID_SIZE)),
-                grid_size=GRID_SIZE,
+                last_px,
+                viewport=self.viewport,
             )
             flat_committed: list[float] = []
             for px, py in committed_pts:
@@ -781,30 +924,30 @@ class CircuitCanvas(tk.Canvas):
                 self.create_line(
                     *flat_committed,
                     fill=self.active_wire_color,
-                    width=2.5,
+                    width=max(1.5, 2.5 * zoom),
                     capstyle=tk.ROUND,
                     joinstyle=tk.ROUND,
                 )
+            r = max(2.5, 3.0 * zoom)
             for gx, gy in self.wire_waypoints:
-                wx, wy = gx * GRID_SIZE, gy * GRID_SIZE
+                wx, wy = self.viewport.world_to_screen(gx, gy)
                 self.create_oval(
-                    wx - 3,
-                    wy - 3,
-                    wx + 3,
-                    wy + 3,
+                    wx - r,
+                    wy - r,
+                    wx + r,
+                    wy + r,
                     fill=self.active_wire_color,
                     outline="#0f172a",
                     width=1,
                 )
-            tail_start = (float(last_gx * GRID_SIZE), float(last_gy * GRID_SIZE))
+            tail_start = last_px
         else:
             tail_start = start_px
 
-        # Dashed preview segment from last anchor to current snapped cursor target.
         if self._snap_target is not None:
             tail_end = (self._snap_target.pixel_x, self._snap_target.pixel_y)
             tail_pts = build_orthogonal_route(
-                tail_start, (), tail_end, grid_size=GRID_SIZE
+                tail_start, (), tail_end, viewport=self.viewport
             )
             flat_tail: list[float] = []
             for px, py in tail_pts:
@@ -813,14 +956,14 @@ class CircuitCanvas(tk.Canvas):
                 self.create_line(
                     *flat_tail,
                     fill=self.active_wire_color,
-                    width=2,
+                    width=max(1.5, 2.0 * zoom),
                     dash=(5, 4),
                     capstyle=tk.ROUND,
                 )
 
     def _draw_snap_cue(self) -> None:
         """Draw a visual snap indicator under the cursor while in Wire mode."""
-        if self.mode != "wire" or self._snap_target is None:
+        if self.mode != "wire" or self._snap_target is None or self._is_panning:
             return
 
         px = self._snap_target.pixel_x
@@ -835,7 +978,9 @@ class CircuitCanvas(tk.Canvas):
                 outline=SNAP_TERMINAL_COLOR,
                 width=2,
             )
-            pin_label = f"{self._snap_target.terminal[0]}.{self._snap_target.terminal[1]}"
+            pin_label = (
+                f"{self._snap_target.terminal[0]}.{self._snap_target.terminal[1]}"
+            )
             self.create_text(
                 px + 13,
                 py - 12,
@@ -845,7 +990,6 @@ class CircuitCanvas(tk.Canvas):
                 anchor="w",
             )
         else:
-            # Highlighted grid-point crosshair + small dot.
             self.create_oval(
                 px - 4,
                 py - 4,
@@ -865,20 +1009,20 @@ class CircuitCanvas(tk.Canvas):
         comp = self.circuit.components.get(self._drag_comp_id)
         if comp is None:
             return
-        cx = comp.grid_x * GRID_SIZE
-        cy = comp.grid_y * GRID_SIZE
+        cx, cy = self.viewport.world_to_screen(comp.grid_x, comp.grid_y)
+        r = 34.0 * self.viewport.zoom
         self.create_rectangle(
-            cx - 34,
-            cy - 34,
-            cx + 34,
-            cy + 34,
+            cx - r,
+            cy - r,
+            cx + r,
+            cy + r,
             outline="#ef4444",
             width=2,
             dash=(4, 3),
         )
         self.create_text(
             cx,
-            cy - 44,
+            cy - r - 10,
             text="OCCUPIED",
             fill="#ef4444",
             font=("TkDefaultFont", 8, "bold"),
@@ -916,11 +1060,10 @@ class CircuitCanvas(tk.Canvas):
 
         for comp in self.circuit.components.values():
             if isinstance(comp, LED) and comp.state == "OVERCURRENT":
-                cx = comp.grid_x * GRID_SIZE
-                cy = comp.grid_y * GRID_SIZE
+                cx, cy = self.viewport.world_to_screen(comp.grid_x, comp.grid_y)
                 self.create_text(
                     cx,
-                    cy - 42,
+                    cy - 42 * self.viewport.zoom,
                     text="OVERCURRENT!",
                     fill="#ef4444",
                     font=("TkDefaultFont", 8, "bold"),
@@ -963,20 +1106,20 @@ class CircuitCanvas(tk.Canvas):
         ammeter_comp_id = self.probe_markers.get("component")
         if ammeter_comp_id and ammeter_comp_id in self.circuit.components:
             comp = self.circuit.components[ammeter_comp_id]
-            cx = comp.grid_x * GRID_SIZE
-            cy = comp.grid_y * GRID_SIZE
+            cx, cy = self.viewport.world_to_screen(comp.grid_x, comp.grid_y)
+            offset = 26.0 * self.viewport.zoom
             self.create_oval(
-                cx + 26,
-                cy - 34,
-                cx + 42,
-                cy - 18,
+                cx + offset,
+                cy - offset - 8,
+                cx + offset + 16,
+                cy - offset + 8,
                 fill="#0284c7",
                 outline="#e0f2fe",
                 width=1,
             )
             self.create_text(
-                cx + 34,
-                cy - 26,
+                cx + offset + 8,
+                cy - offset,
                 text="A",
                 fill="#ffffff",
                 font=("TkDefaultFont", 8, "bold"),

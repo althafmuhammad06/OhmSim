@@ -2,6 +2,7 @@
 
 import tkinter as tk
 
+from circuit_sim.gui.viewport import BASE_GRID_SIZE, DEFAULT_VIEWPORT, Viewport
 from circuit_sim.models import (
     Capacitor,
     Component,
@@ -14,7 +15,7 @@ from circuit_sim.models import (
     Switch,
 )
 
-GRID_SIZE: int = 30  # Pixels per grid unit.
+GRID_SIZE: int = int(BASE_GRID_SIZE)  # Default 100% pixels per grid unit.
 
 # Visual palette tuned for dark-mode clarity.
 COLOR_COMPONENT = "#e2e8f0"
@@ -61,29 +62,44 @@ def get_terminal_local_offsets(component: Component) -> dict[str, tuple[float, f
     return {"a": (-2.0, 0.0), "b": (2.0, 0.0)}
 
 
-def get_terminal_pixel_positions(
+def get_terminal_world_positions(
     component: Component,
 ) -> dict[str, tuple[float, float]]:
-    """Return absolute Canvas (x, y) pixel positions for all terminals."""
-    cx = component.grid_x * GRID_SIZE
-    cy = component.grid_y * GRID_SIZE
+    """Return world grid coordinates (wx, wy) for all terminals of a component."""
     positions: dict[str, tuple[float, float]] = {}
-
     for name, (dx, dy) in get_terminal_local_offsets(component).items():
         rx, ry = rotate_offset(dx, dy, component.rotation)
-        positions[name] = (cx + rx * GRID_SIZE, cy + ry * GRID_SIZE)
+        positions[name] = (component.grid_x + rx, component.grid_y + ry)
     return positions
 
 
+def get_terminal_pixel_positions(
+    component: Component,
+    viewport: Viewport | None = None,
+) -> dict[str, tuple[float, float]]:
+    """Return Canvas screen pixel positions for all terminals under `viewport`."""
+    vp = viewport or DEFAULT_VIEWPORT
+    return {
+        name: vp.world_to_screen(wx, wy)
+        for name, (wx, wy) in get_terminal_world_positions(component).items()
+    }
+
+
 def _to_canvas(
-    component: Component, local_x: float, local_y: float
+    component: Component, local_x: float, local_y: float, viewport: Viewport
 ) -> tuple[float, float]:
-    """Convert local grid units (relative to component center) to Canvas pixels."""
+    """Convert local grid units (relative to component center) to screen pixels."""
     rx, ry = rotate_offset(local_x, local_y, component.rotation)
-    return (
-        component.grid_x * GRID_SIZE + rx * GRID_SIZE,
-        component.grid_y * GRID_SIZE + ry * GRID_SIZE,
-    )
+    return viewport.world_to_screen(component.grid_x + rx, component.grid_y + ry)
+
+
+def _scaled_width(base_width: float, viewport: Viewport) -> float:
+    return max(1.0, base_width * viewport.zoom)
+
+
+def _scaled_font(base_size: int, viewport: Viewport, bold: bool = False) -> tuple:
+    size = max(6, round(base_size * viewport.zoom))
+    return ("TkDefaultFont", size, "bold") if bold else ("TkDefaultFont", size)
 
 
 def _draw_polyline(
@@ -91,14 +107,21 @@ def _draw_polyline(
     component: Component,
     points: list[tuple[float, float]],
     color: str,
-    width: int = 2,
+    viewport: Viewport,
+    width: float = 2.0,
 ) -> None:
     """Draw a rotated polyline defined in local grid coordinates."""
     coords: list[float] = []
     for lx, ly in points:
-        px, py = _to_canvas(component, lx, ly)
+        px, py = _to_canvas(component, lx, ly, viewport)
         coords.extend((px, py))
-    canvas.create_line(*coords, fill=color, width=width, capstyle=tk.ROUND, joinstyle=tk.ROUND)
+    canvas.create_line(
+        *coords,
+        fill=color,
+        width=_scaled_width(width, viewport),
+        capstyle=tk.ROUND,
+        joinstyle=tk.ROUND,
+    )
 
 
 def _draw_polygon(
@@ -106,15 +129,21 @@ def _draw_polygon(
     component: Component,
     points: list[tuple[float, float]],
     outline: str,
+    viewport: Viewport,
     fill: str = "",
-    width: int = 2,
+    width: float = 2.0,
 ) -> None:
     """Draw a rotated polygon defined in local grid coordinates."""
     coords: list[float] = []
     for lx, ly in points:
-        px, py = _to_canvas(component, lx, ly)
+        px, py = _to_canvas(component, lx, ly, viewport)
         coords.extend((px, py))
-    canvas.create_polygon(*coords, outline=outline, fill=fill, width=width)
+    canvas.create_polygon(
+        *coords,
+        outline=outline,
+        fill=fill,
+        width=_scaled_width(width, viewport),
+    )
 
 
 def _short_value_label(component: Component) -> str:
@@ -158,28 +187,30 @@ def draw_component(
     component: Component,
     is_selected: bool = False,
     active_pin: tuple[str, str] | None = None,
+    viewport: Viewport | None = None,
 ) -> None:
     """Render a component's schematic symbol, terminal pins, and text labels."""
+    vp = viewport or DEFAULT_VIEWPORT
     stroke = COLOR_SELECTED if is_selected else COLOR_COMPONENT
-    cx = component.grid_x * GRID_SIZE
-    cy = component.grid_y * GRID_SIZE
+    cx, cy = vp.world_to_screen(component.grid_x, component.grid_y)
+    zoom = vp.zoom
 
     # Selection highlight box.
     if is_selected:
         if isinstance(component, Ground):
             canvas.create_rectangle(
-                cx - 28,
-                cy - 36,
-                cx + 28,
-                cy + 28,
+                cx - 28 * zoom,
+                cy - 36 * zoom,
+                cx + 28 * zoom,
+                cy + 28 * zoom,
                 outline=COLOR_SELECTED,
                 dash=(4, 3),
                 width=1,
             )
         else:
             is_vertical = component.rotation in (90, 270)
-            half_w = 26 if is_vertical else 66
-            half_h = 66 if is_vertical else 26
+            half_w = (26 if is_vertical else 66) * zoom
+            half_h = (66 if is_vertical else 26) * zoom
             canvas.create_rectangle(
                 cx - half_w,
                 cy - half_h,
@@ -192,38 +223,38 @@ def draw_component(
 
     # Dispatch schematic drawing (check LED before Diode since LED inherits Diode).
     if isinstance(component, Resistor):
-        _draw_resistor(canvas, component, stroke)
+        _draw_resistor(canvas, component, stroke, vp)
     elif isinstance(component, Capacitor):
-        _draw_capacitor(canvas, component, stroke)
+        _draw_capacitor(canvas, component, stroke, vp)
     elif isinstance(component, Inductor):
-        _draw_inductor(canvas, component, stroke)
+        _draw_inductor(canvas, component, stroke, vp)
     elif isinstance(component, DCVoltageSource):
-        _draw_dc_source(canvas, component, stroke)
+        _draw_dc_source(canvas, component, stroke, vp)
     elif isinstance(component, Ground):
-        _draw_ground(canvas, component, stroke)
+        _draw_ground(canvas, component, stroke, vp)
     elif isinstance(component, Switch):
-        _draw_switch(canvas, component, stroke)
+        _draw_switch(canvas, component, stroke, vp)
     elif isinstance(component, LED):
-        _draw_led(canvas, component, stroke)
+        _draw_led(canvas, component, stroke, vp)
     elif isinstance(component, Diode):
-        _draw_diode(canvas, component, stroke)
+        _draw_diode(canvas, component, stroke, vp)
 
     # Draw terminal pin circles.
-    for term_name, (px, py) in get_terminal_pixel_positions(component).items():
+    for term_name, (px, py) in get_terminal_pixel_positions(component, vp).items():
         term = component.get_terminal(term_name)
         is_active = active_pin == (component.component_id, term_name)
         if is_active:
             pin_fill = COLOR_PIN_ACTIVE
-            radius = 6
+            radius = max(3.5, 6.0 * zoom)
         elif term.node_id == "GND":
             pin_fill = COLOR_PIN_GROUND
-            radius = 5
+            radius = max(3.0, 5.0 * zoom)
         elif term.node_id is not None:
             pin_fill = COLOR_PIN_CONNECTED
-            radius = 5
+            radius = max(3.0, 5.0 * zoom)
         else:
             pin_fill = COLOR_PIN_IDLE
-            radius = 4
+            radius = max(2.5, 4.0 * zoom)
 
         canvas.create_oval(
             px - radius,
@@ -238,49 +269,50 @@ def draw_component(
     # Draw component ID and value label neatly outside the symbol.
     value_text = _short_value_label(component)
     if isinstance(component, Ground):
-        label_x, label_y = cx, cy + 28
         canvas.create_text(
-            label_x,
-            label_y,
+            cx,
+            cy + 28 * zoom,
             text=component.component_id,
             fill=COLOR_LABEL,
-            font=("TkDefaultFont", 9, "bold"),
+            font=_scaled_font(9, vp, bold=True),
         )
     elif component.rotation in (90, 270):
         canvas.create_text(
-            cx + 28,
-            cy - 7,
+            cx + 28 * zoom,
+            cy - 7 * zoom,
             text=component.component_id,
             fill=COLOR_LABEL,
-            font=("TkDefaultFont", 9, "bold"),
+            font=_scaled_font(9, vp, bold=True),
             anchor="w",
         )
         canvas.create_text(
-            cx + 28,
-            cy + 9,
+            cx + 28 * zoom,
+            cy + 9 * zoom,
             text=value_text,
             fill=COLOR_SUBLABEL,
-            font=("TkDefaultFont", 8),
+            font=_scaled_font(8, vp),
             anchor="w",
         )
     else:
         canvas.create_text(
             cx,
-            cy - 26,
+            cy - 26 * zoom,
             text=component.component_id,
             fill=COLOR_LABEL,
-            font=("TkDefaultFont", 9, "bold"),
+            font=_scaled_font(9, vp, bold=True),
         )
         canvas.create_text(
             cx,
-            cy + 26,
+            cy + 26 * zoom,
             text=value_text,
             fill=COLOR_SUBLABEL,
-            font=("TkDefaultFont", 8),
+            font=_scaled_font(8, vp),
         )
 
 
-def _draw_resistor(canvas: tk.Canvas, comp: Resistor, color: str) -> None:
+def _draw_resistor(
+    canvas: tk.Canvas, comp: Resistor, color: str, vp: Viewport
+) -> None:
     """IEEE zigzag resistor symbol."""
     points = [
         (-2.0, 0.0),
@@ -294,21 +326,25 @@ def _draw_resistor(canvas: tk.Canvas, comp: Resistor, color: str) -> None:
         (1.05, 0.0),
         (2.0, 0.0),
     ]
-    _draw_polyline(canvas, comp, points, color, width=2)
+    _draw_polyline(canvas, comp, points, color, vp, width=2.0)
 
 
-def _draw_capacitor(canvas: tk.Canvas, comp: Capacitor, color: str) -> None:
+def _draw_capacitor(
+    canvas: tk.Canvas, comp: Capacitor, color: str, vp: Viewport
+) -> None:
     """Parallel-plate capacitor symbol."""
-    _draw_polyline(canvas, comp, [(-2.0, 0.0), (-0.22, 0.0)], color, width=2)
-    _draw_polyline(canvas, comp, [(-0.22, -0.6), (-0.22, 0.6)], color, width=3)
-    _draw_polyline(canvas, comp, [(0.22, -0.6), (0.22, 0.6)], color, width=3)
-    _draw_polyline(canvas, comp, [(0.22, 0.0), (2.0, 0.0)], color, width=2)
+    _draw_polyline(canvas, comp, [(-2.0, 0.0), (-0.22, 0.0)], color, vp, width=2.0)
+    _draw_polyline(canvas, comp, [(-0.22, -0.6), (-0.22, 0.6)], color, vp, width=3.0)
+    _draw_polyline(canvas, comp, [(0.22, -0.6), (0.22, 0.6)], color, vp, width=3.0)
+    _draw_polyline(canvas, comp, [(0.22, 0.0), (2.0, 0.0)], color, vp, width=2.0)
 
 
-def _draw_inductor(canvas: tk.Canvas, comp: Inductor, color: str) -> None:
+def _draw_inductor(
+    canvas: tk.Canvas, comp: Inductor, color: str, vp: Viewport
+) -> None:
     """Four-coil inductor symbol constructed from smooth polygonal loops."""
-    _draw_polyline(canvas, comp, [(-2.0, 0.0), (-1.2, 0.0)], color, width=2)
-    _draw_polyline(canvas, comp, [(1.2, 0.0), (2.0, 0.0)], color, width=2)
+    _draw_polyline(canvas, comp, [(-2.0, 0.0), (-1.2, 0.0)], color, vp, width=2.0)
+    _draw_polyline(canvas, comp, [(1.2, 0.0), (2.0, 0.0)], color, vp, width=2.0)
 
     coil_points: list[tuple[float, float]] = [(-1.2, 0.0)]
     for i in range(4):
@@ -321,95 +357,107 @@ def _draw_inductor(canvas: tk.Canvas, comp: Inductor, color: str) -> None:
                 (x0 + 0.6, 0.0),
             ]
         )
-    _draw_polyline(canvas, comp, coil_points, color, width=2)
+    _draw_polyline(canvas, comp, coil_points, color, vp, width=2.0)
 
 
-def _draw_dc_source(canvas: tk.Canvas, comp: DCVoltageSource, color: str) -> None:
+def _draw_dc_source(
+    canvas: tk.Canvas, comp: DCVoltageSource, color: str, vp: Viewport
+) -> None:
     """DC battery / voltage source with long (+) and short thick (-) plates."""
-    _draw_polyline(canvas, comp, [(-2.0, 0.0), (-0.28, 0.0)], color, width=2)
-    _draw_polyline(canvas, comp, [(-0.28, -0.7), (-0.28, 0.7)], color, width=2)
-    _draw_polyline(canvas, comp, [(0.28, -0.35), (0.28, 0.35)], color, width=4)
-    _draw_polyline(canvas, comp, [(0.28, 0.0), (2.0, 0.0)], color, width=2)
+    _draw_polyline(canvas, comp, [(-2.0, 0.0), (-0.28, 0.0)], color, vp, width=2.0)
+    _draw_polyline(canvas, comp, [(-0.28, -0.7), (-0.28, 0.7)], color, vp, width=2.0)
+    _draw_polyline(canvas, comp, [(0.28, -0.35), (0.28, 0.35)], color, vp, width=4.0)
+    _draw_polyline(canvas, comp, [(0.28, 0.0), (2.0, 0.0)], color, vp, width=2.0)
 
-    # Polarity markers '+' near pos terminal and '-' near neg terminal.
-    px, py = _to_canvas(comp, -0.75, -0.45)
-    nx, ny = _to_canvas(comp, 0.75, -0.45)
-    canvas.create_text(px, py, text="+", fill="#f87171", font=("TkDefaultFont", 10, "bold"))
-    canvas.create_text(nx, ny, text="-", fill="#60a5fa", font=("TkDefaultFont", 11, "bold"))
+    px, py = _to_canvas(comp, -0.75, -0.45, vp)
+    nx, ny = _to_canvas(comp, 0.75, -0.45, vp)
+    canvas.create_text(px, py, text="+", fill="#f87171", font=_scaled_font(10, vp, bold=True))
+    canvas.create_text(nx, ny, text="-", fill="#60a5fa", font=_scaled_font(11, vp, bold=True))
 
 
-def _draw_ground(canvas: tk.Canvas, comp: Ground, color: str) -> None:
+def _draw_ground(
+    canvas: tk.Canvas, comp: Ground, color: str, vp: Viewport
+) -> None:
     """Earth ground reference symbol."""
     gnd_color = COLOR_SELECTED if color == COLOR_SELECTED else COLOR_PIN_GROUND
-    _draw_polyline(canvas, comp, [(0.0, -1.0), (0.0, 0.0)], gnd_color, width=2)
-    _draw_polyline(canvas, comp, [(-0.65, 0.0), (0.65, 0.0)], gnd_color, width=3)
-    _draw_polyline(canvas, comp, [(-0.42, 0.28), (0.42, 0.28)], gnd_color, width=2)
-    _draw_polyline(canvas, comp, [(-0.2, 0.56), (0.2, 0.56)], gnd_color, width=2)
+    _draw_polyline(canvas, comp, [(0.0, -1.0), (0.0, 0.0)], gnd_color, vp, width=2.0)
+    _draw_polyline(canvas, comp, [(-0.65, 0.0), (0.65, 0.0)], gnd_color, vp, width=3.0)
+    _draw_polyline(canvas, comp, [(-0.42, 0.28), (0.42, 0.28)], gnd_color, vp, width=2.0)
+    _draw_polyline(canvas, comp, [(-0.2, 0.56), (0.2, 0.56)], gnd_color, vp, width=2.0)
 
 
-def _draw_switch(canvas: tk.Canvas, comp: Switch, color: str) -> None:
+def _draw_switch(
+    canvas: tk.Canvas, comp: Switch, color: str, vp: Viewport
+) -> None:
     """SPST switch showing either an open angled lever or a closed contact."""
-    _draw_polyline(canvas, comp, [(-2.0, 0.0), (-0.75, 0.0)], color, width=2)
-    _draw_polyline(canvas, comp, [(0.75, 0.0), (2.0, 0.0)], color, width=2)
+    _draw_polyline(canvas, comp, [(-2.0, 0.0), (-0.75, 0.0)], color, vp, width=2.0)
+    _draw_polyline(canvas, comp, [(0.75, 0.0), (2.0, 0.0)], color, vp, width=2.0)
 
-    # Contact dots.
+    dot_r = max(2.0, 3.0 * vp.zoom)
     for lx in (-0.75, 0.75):
-        px, py = _to_canvas(comp, lx, 0.0)
-        canvas.create_oval(px - 3, py - 3, px + 3, py + 3, fill=color, outline=color)
+        px, py = _to_canvas(comp, lx, 0.0, vp)
+        canvas.create_oval(
+            px - dot_r, py - dot_r, px + dot_r, py + dot_r, fill=color, outline=color
+        )
 
     if comp.is_closed:
-        _draw_polyline(canvas, comp, [(-0.75, 0.0), (0.75, 0.0)], "#22c55e", width=3)
+        _draw_polyline(canvas, comp, [(-0.75, 0.0), (0.75, 0.0)], "#22c55e", vp, width=3.0)
     else:
-        _draw_polyline(canvas, comp, [(-0.75, 0.0), (0.65, -0.58)], color, width=2)
+        _draw_polyline(canvas, comp, [(-0.75, 0.0), (0.65, -0.58)], color, vp, width=2.0)
 
 
-def _draw_diode(canvas: tk.Canvas, comp: Diode, color: str) -> None:
+def _draw_diode(
+    canvas: tk.Canvas, comp: Diode, color: str, vp: Viewport
+) -> None:
     """Standard diode triangle (anode -> cathode) and cathode bar."""
-    _draw_polyline(canvas, comp, [(-2.0, 0.0), (-0.45, 0.0)], color, width=2)
-    _draw_polyline(canvas, comp, [(0.45, 0.0), (2.0, 0.0)], color, width=2)
+    _draw_polyline(canvas, comp, [(-2.0, 0.0), (-0.45, 0.0)], color, vp, width=2.0)
+    _draw_polyline(canvas, comp, [(0.45, 0.0), (2.0, 0.0)], color, vp, width=2.0)
     _draw_polygon(
         canvas,
         comp,
         [(-0.45, -0.5), (-0.45, 0.5), (0.45, 0.0)],
         outline=color,
+        viewport=vp,
         fill="#1e293b",
-        width=2,
+        width=2.0,
     )
-    _draw_polyline(canvas, comp, [(0.45, -0.52), (0.45, 0.52)], color, width=3)
+    _draw_polyline(canvas, comp, [(0.45, -0.52), (0.45, 0.52)], color, vp, width=3.0)
 
 
-def _draw_led(canvas: tk.Canvas, comp: LED, color: str) -> None:
+def _draw_led(
+    canvas: tk.Canvas, comp: LED, color: str, vp: Viewport
+) -> None:
     """LED symbol with light-emission arrows and state-aware color fill."""
     led_tint = LED_COLOR_MAP.get(comp.color, "#ef4444")
     is_lit = comp.state in ("LIT", "DIM", "OVERCURRENT")
 
     if is_lit:
-        cx = comp.grid_x * GRID_SIZE
-        cy = comp.grid_y * GRID_SIZE
+        cx, cy = vp.world_to_screen(comp.grid_x, comp.grid_y)
+        halo_r = 24.0 * vp.zoom
         halo_color = "#dc2626" if comp.state == "OVERCURRENT" else led_tint
         canvas.create_oval(
-            cx - 24,
-            cy - 24,
-            cx + 24,
-            cy + 24,
+            cx - halo_r,
+            cy - halo_r,
+            cx + halo_r,
+            cy + halo_r,
             outline=halo_color,
-            width=2,
+            width=_scaled_width(2.0, vp),
             dash=(3, 2) if comp.state == "OVERCURRENT" else (),
         )
 
-    _draw_polyline(canvas, comp, [(-2.0, 0.0), (-0.45, 0.0)], color, width=2)
-    _draw_polyline(canvas, comp, [(0.45, 0.0), (2.0, 0.0)], color, width=2)
+    _draw_polyline(canvas, comp, [(-2.0, 0.0), (-0.45, 0.0)], color, vp, width=2.0)
+    _draw_polyline(canvas, comp, [(0.45, 0.0), (2.0, 0.0)], color, vp, width=2.0)
     _draw_polygon(
         canvas,
         comp,
         [(-0.45, -0.5), (-0.45, 0.5), (0.45, 0.0)],
         outline=color,
+        viewport=vp,
         fill=led_tint if is_lit else "#1e293b",
-        width=2,
+        width=2.0,
     )
-    _draw_polyline(canvas, comp, [(0.45, -0.52), (0.45, 0.52)], color, width=3)
+    _draw_polyline(canvas, comp, [(0.45, -0.52), (0.45, 0.52)], color, vp, width=3.0)
 
-    # Two small diagonal arrows representing light emission.
     arrow_color = led_tint if is_lit else COLOR_SUBLABEL
-    _draw_polyline(canvas, comp, [(0.05, -0.55), (0.45, -0.95)], arrow_color, width=2)
-    _draw_polyline(canvas, comp, [(0.42, -0.55), (0.82, -0.95)], arrow_color, width=2)
+    _draw_polyline(canvas, comp, [(0.05, -0.55), (0.45, -0.95)], arrow_color, vp, width=2.0)
+    _draw_polyline(canvas, comp, [(0.42, -0.55), (0.82, -0.95)], arrow_color, vp, width=2.0)

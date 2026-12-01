@@ -25,6 +25,10 @@ from circuit_sim.io import (
 from circuit_sim.models import Circuit, Component, DEFAULT_WIRE_COLOR, Switch, Wire
 
 DEMO_PLACEHOLDER = "Load Demo..."
+TOOL_ACTIVE_BG = "#2563eb"
+TOOL_ACTIVE_HOVER = "#1d4ed8"
+TOOL_IDLE_BG = "#334155"
+TOOL_IDLE_HOVER = "#475569"
 
 
 class CircuitSimulatorApp(ctk.CTk):
@@ -45,11 +49,12 @@ class CircuitSimulatorApp(ctk.CTk):
         self.active_wire_color: str = DEFAULT_WIRE_COLOR
 
         self._update_window_title()
-        self.geometry("1340x780")
-        self.minsize(1160, 640)
+        self.geometry("1360x780")
+        self.minsize(1180, 640)
 
         self._build_layout()
         self._bind_shortcuts()
+        self._set_tool_buttons_visual("select")
         self._refresh_panels()
         self._update_history_buttons()
 
@@ -66,7 +71,7 @@ class CircuitSimulatorApp(ctk.CTk):
         self._build_right_panel()
         self._build_status_bar()
 
-        # Wayland-safe in-window dropdown overlay for selecting wire colours.
+        # Wayland-safe in-window dropdown overlay anchored directly under the Wire split-button.
         self.wire_color_dropdown = WireColorDropdown(
             self,
             on_select_color=self._on_wire_color_chosen,
@@ -81,67 +86,104 @@ class CircuitSimulatorApp(ctk.CTk):
             toolbar, text="Tool:", font=ctk.CTkFont(size=12, weight="bold")
         ).pack(side="left", padx=(10, 5), pady=8)
 
-        self.mode_selector = ctk.CTkSegmentedButton(
-            toolbar,
-            values=["Select", "Wire", "Delete"],
-            command=self._on_mode_segment_change,
-        )
-        self.mode_selector.set("Select")
-        self.mode_selector.pack(side="left", padx=(3, 2), pady=8)
+        # Grouped tool strip: [ Select ] [ Wire | ▾ ] [ Delete ]
+        tool_group = ctk.CTkFrame(toolbar, fg_color="#1e293b", corner_radius=7)
+        tool_group.pack(side="left", padx=(2, 6), pady=8)
 
-        # Wire colour dropdown trigger right next to the Wire tool.
-        self.wire_color_btn = ctk.CTkButton(
-            toolbar,
-            text="▾",
-            width=36,
+        self.select_tool_btn = ctk.CTkButton(
+            tool_group,
+            text="Select",
+            width=56,
             height=28,
-            corner_radius=6,
+            corner_radius=5,
+            fg_color=TOOL_ACTIVE_BG,
+            hover_color=TOOL_ACTIVE_HOVER,
+            command=lambda: self._on_tool_selected("select"),
+        )
+        self.select_tool_btn.pack(side="left", padx=(3, 2), pady=3)
+
+        # Split-button pairing Wire mode and its colour dropdown directly together.
+        self.wire_split_frame = ctk.CTkFrame(
+            tool_group, fg_color="transparent", corner_radius=5
+        )
+        self.wire_split_frame.pack(side="left", padx=2, pady=3)
+
+        self.wire_tool_btn = ctk.CTkButton(
+            self.wire_split_frame,
+            text="Wire",
+            width=48,
+            height=28,
+            corner_radius=5,
+            fg_color=TOOL_IDLE_BG,
+            hover_color=TOOL_IDLE_HOVER,
+            command=lambda: self._on_tool_selected("wire"),
+        )
+        self.wire_tool_btn.pack(side="left", padx=(0, 1))
+
+        self.wire_color_btn = ctk.CTkButton(
+            self.wire_split_frame,
+            text="▾",
+            width=26,
+            height=28,
+            corner_radius=5,
             fg_color=self.active_wire_color,
             hover_color=self.active_wire_color,
             text_color="#0f172a",
-            border_width=2,
+            border_width=1,
             border_color="#cbd5e1",
             font=ctk.CTkFont(size=12, weight="bold"),
             command=self._on_wire_color_btn_clicked,
         )
-        self.wire_color_btn.pack(side="left", padx=(2, 6), pady=8)
+        self.wire_color_btn.pack(side="left")
+
+        self.delete_tool_btn = ctk.CTkButton(
+            tool_group,
+            text="Delete",
+            width=56,
+            height=28,
+            corner_radius=5,
+            fg_color=TOOL_IDLE_BG,
+            hover_color=TOOL_IDLE_HOVER,
+            command=lambda: self._on_tool_selected("delete"),
+        )
+        self.delete_tool_btn.pack(side="left", padx=(2, 3), pady=3)
 
         ctk.CTkButton(
             toolbar,
             text="Rotate",
-            width=64,
+            width=58,
             fg_color="#334155",
             hover_color="#475569",
             command=self._on_rotate_clicked,
-        ).pack(side="left", padx=(4, 3), pady=8)
+        ).pack(side="left", padx=(4, 2), pady=8)
 
         # Undo / Redo controls.
         self.undo_btn = ctk.CTkButton(
             toolbar,
             text="↶ Undo",
-            width=66,
+            width=64,
             fg_color="#334155",
             hover_color="#475569",
             state="disabled",
             command=self._on_undo,
         )
-        self.undo_btn.pack(side="left", padx=(6, 2), pady=8)
+        self.undo_btn.pack(side="left", padx=(4, 2), pady=8)
 
         self.redo_btn = ctk.CTkButton(
             toolbar,
             text="↷ Redo",
-            width=66,
+            width=64,
             fg_color="#334155",
             hover_color="#475569",
             state="disabled",
             command=self._on_redo,
         )
-        self.redo_btn.pack(side="left", padx=(2, 6), pady=8)
+        self.redo_btn.pack(side="left", padx=(2, 4), pady=8)
 
         ctk.CTkButton(
             toolbar,
             text="Clear",
-            width=54,
+            width=50,
             fg_color="#7f1d1d",
             hover_color="#991b1b",
             command=self._on_clear_clicked,
@@ -151,16 +193,16 @@ class CircuitSimulatorApp(ctk.CTk):
         ctk.CTkButton(
             toolbar,
             text="Save",
-            width=52,
+            width=48,
             fg_color="#1e293b",
             hover_color="#334155",
             command=self._on_save_clicked,
-        ).pack(side="left", padx=(8, 2), pady=8)
+        ).pack(side="left", padx=(6, 2), pady=8)
 
         ctk.CTkButton(
             toolbar,
             text="Load",
-            width=52,
+            width=48,
             fg_color="#1e293b",
             hover_color="#334155",
             command=self._on_load_clicked,
@@ -169,14 +211,25 @@ class CircuitSimulatorApp(ctk.CTk):
         self.demo_menu = ctk.CTkOptionMenu(
             toolbar,
             values=list(DEMO_PRESETS.keys()),
-            width=160,
+            width=150,
             fg_color="#1e3a8a",
             button_color="#1d4ed8",
             button_hover_color="#2563eb",
             command=self._on_demo_selected,
         )
         self.demo_menu.set(DEMO_PLACEHOLDER)
-        self.demo_menu.pack(side="left", padx=(6, 4), pady=8)
+        self.demo_menu.pack(side="left", padx=(4, 4), pady=8)
+
+        # Zoom readout & Reset View button (click or Ctrl+0 to reset to 100%).
+        self.zoom_btn = ctk.CTkButton(
+            toolbar,
+            text="100%",
+            width=52,
+            fg_color="#1e293b",
+            hover_color="#334155",
+            command=self._on_reset_view_clicked,
+        )
+        self.zoom_btn.pack(side="left", padx=(4, 4), pady=8)
 
         # Simulation controls on the right side of the toolbar.
         self.sim_badge = ctk.CTkLabel(
@@ -186,7 +239,7 @@ class CircuitSimulatorApp(ctk.CTk):
             fg_color="#1e293b",
             text_color="#94a3b8",
             corner_radius=6,
-            width=74,
+            width=72,
             height=26,
         )
         self.sim_badge.pack(side="right", padx=(4, 10), pady=8)
@@ -194,7 +247,7 @@ class CircuitSimulatorApp(ctk.CTk):
         self.reset_btn = ctk.CTkButton(
             toolbar,
             text="Reset",
-            width=56,
+            width=54,
             fg_color="#334155",
             hover_color="#475569",
             command=self._on_reset_simulation,
@@ -204,7 +257,7 @@ class CircuitSimulatorApp(ctk.CTk):
         self.stop_btn = ctk.CTkButton(
             toolbar,
             text="Stop",
-            width=54,
+            width=52,
             fg_color="#b45309",
             hover_color="#d97706",
             state="disabled",
@@ -215,7 +268,7 @@ class CircuitSimulatorApp(ctk.CTk):
         self.run_btn = ctk.CTkButton(
             toolbar,
             text="▶ Run",
-            width=68,
+            width=66,
             fg_color="#15803d",
             hover_color="#16a34a",
             command=self._on_run_simulation,
@@ -244,6 +297,7 @@ class CircuitSimulatorApp(ctk.CTk):
             on_probe_picked=self._on_probe_picked,
             on_canvas_interact=self._close_popovers,
             on_wire_selected=self._on_wire_selected,
+            on_viewport_change=self._on_viewport_changed,
         )
         self.canvas.grid(row=0, column=0, sticky="nsew", padx=2, pady=2)
 
@@ -299,7 +353,7 @@ class CircuitSimulatorApp(ctk.CTk):
 
         self.status_label = ctk.CTkLabel(
             bar,
-            text="Ready — In Wire mode, click a terminal, click grid points for bends, then click a second terminal.",
+            text="Ready — Scroll to zoom, Middle-drag or Space+drag to pan, click 100% (or Ctrl+0) to reset view.",
             font=ctk.CTkFont(size=11),
             text_color="#94a3b8",
         )
@@ -317,6 +371,9 @@ class CircuitSimulatorApp(ctk.CTk):
         self.bind("<Control-Z>", self._on_redo_shortcut)
         self.bind("<Control-y>", self._on_redo_shortcut)
         self.bind("<Control-Y>", self._on_redo_shortcut)
+        self.bind("<Control-0>", lambda _e: self._on_reset_view_clicked())
+        self.bind("<KeyPress-space>", self._on_space_press)
+        self.bind("<KeyRelease-space>", self._on_space_release)
 
     def _is_text_input_focused(self) -> bool:
         """Return True if focus is inside an Entry or Text widget."""
@@ -326,6 +383,37 @@ class CircuitSimulatorApp(ctk.CTk):
     def _close_popovers(self) -> None:
         if hasattr(self, "wire_color_dropdown"):
             self.wire_color_dropdown.close()
+
+    def _set_tool_buttons_visual(self, active_mode: str | None) -> None:
+        """Highlight the currently active tool button among Select, Wire, Delete."""
+        mapping = {
+            "select": self.select_tool_btn,
+            "wire": self.wire_tool_btn,
+            "delete": self.delete_tool_btn,
+        }
+        for mode_key, btn in mapping.items():
+            if mode_key == active_mode:
+                btn.configure(fg_color=TOOL_ACTIVE_BG, hover_color=TOOL_ACTIVE_HOVER)
+            else:
+                btn.configure(fg_color=TOOL_IDLE_BG, hover_color=TOOL_IDLE_HOVER)
+
+    # ------------------------------------------------------------------
+    # Viewport & Space-Panning Handlers
+    # ------------------------------------------------------------------
+
+    def _on_viewport_changed(self, zoom_percent: int) -> None:
+        self.zoom_btn.configure(text=f"{zoom_percent}%")
+
+    def _on_reset_view_clicked(self) -> None:
+        self._close_popovers()
+        self.canvas.reset_view()
+
+    def _on_space_press(self, _event: object) -> None:
+        if not self._is_text_input_focused():
+            self.canvas.set_space_pan_armed(True)
+
+    def _on_space_release(self, _event: object) -> None:
+        self.canvas.set_space_pan_armed(False)
 
     # ------------------------------------------------------------------
     # Wire Colour Dropdown Handlers
@@ -342,7 +430,8 @@ class CircuitSimulatorApp(ctk.CTk):
         self.wire_color_dropdown.set_selected_color(hex_color)
 
     def _on_wire_color_btn_clicked(self) -> None:
-        self.wire_color_dropdown.toggle_below(self.wire_color_btn, self)
+        # Anchor directly under the [Wire | ▾] split-button container.
+        self.wire_color_dropdown.toggle_below(self.wire_split_frame, self)
 
     def _on_wire_color_chosen(self, color_name: str, hex_code: str) -> None:
         self.active_wire_color = hex_code
@@ -356,7 +445,7 @@ class CircuitSimulatorApp(ctk.CTk):
 
         # Otherwise, arm Wire mode so the user can draw immediately in that colour.
         self.sidebar.set_active(None)
-        self.mode_selector.set("Wire")
+        self._set_tool_buttons_visual("wire")
         self.canvas.set_mode("wire")
         self._set_status(
             f"Wire colour set to {color_name}. Click a terminal to start wiring."
@@ -385,7 +474,7 @@ class CircuitSimulatorApp(ctk.CTk):
         )
 
     def _apply_restored_circuit(self, restored: Circuit, status_msg: str) -> None:
-        """Swap in an undone/redone circuit while preserving selection and sim consistency."""
+        """Swap in an undone/redone circuit while preserving camera, selection, and sim consistency."""
         self._close_popovers()
         prev_selected_comp = self.canvas.selected_component_id
         prev_selected_wire = self.canvas.selected_wire_id
@@ -450,6 +539,7 @@ class CircuitSimulatorApp(ctk.CTk):
         filepath: Path | None = None,
         reset_history: bool = True,
         history_label: str = "Load circuit",
+        reset_camera: bool = True,
     ) -> None:
         """Replace the active circuit cleanly and synchronize GUI, history, and sim state."""
         self._close_popovers()
@@ -467,10 +557,13 @@ class CircuitSimulatorApp(ctk.CTk):
         self.canvas.selected_wire_id = None
         self.canvas.wire_start_pin = None
         self.canvas.wire_waypoints.clear()
+        if reset_camera:
+            self.canvas.viewport.reset()
+            self._on_viewport_changed(self.canvas.viewport.zoom_percent)
         self.canvas.set_simulation_result(None)
 
         self.sidebar.set_active(None)
-        self.mode_selector.set("Select")
+        self._set_tool_buttons_visual("select")
         self.canvas.set_mode("select")
         self.multimeter_panel.reset_probes()
         self._update_wire_color_swatch(self.active_wire_color)
@@ -535,6 +628,7 @@ class CircuitSimulatorApp(ctk.CTk):
             filepath=path,
             reset_history=True,
             history_label=f"Load {path.name}",
+            reset_camera=True,
         )
 
     def _on_demo_selected(self, preset_name: str) -> None:
@@ -548,6 +642,7 @@ class CircuitSimulatorApp(ctk.CTk):
             filepath=None,
             reset_history=True,
             history_label=f"Load demo: {preset_name}",
+            reset_camera=True,
         )
 
     # ------------------------------------------------------------------
@@ -608,10 +703,10 @@ class CircuitSimulatorApp(ctk.CTk):
     # Event Callbacks
     # ------------------------------------------------------------------
 
-    def _on_mode_segment_change(self, value: str) -> None:
+    def _on_tool_selected(self, mode: str) -> None:
         self._close_popovers()
         self.sidebar.set_active(None)
-        mode = value.lower()
+        self._set_tool_buttons_visual(mode)
         self.canvas.set_mode(mode)
         if mode == "wire":
             color_name = get_wire_color_name(self.active_wire_color)
@@ -620,11 +715,11 @@ class CircuitSimulatorApp(ctk.CTk):
                 f"or click ▾ beside Wire to change colour."
             )
         else:
-            self._set_status(f"Switched to {value} mode.")
+            self._set_status(f"Switched to {mode.capitalize()} mode.")
 
     def _on_library_component_selected(self, comp_key: str) -> None:
         self._close_popovers()
-        self.mode_selector.set("")
+        self._set_tool_buttons_visual(None)
         self.canvas.set_mode("place", comp_key=comp_key)
         self._set_status(f"Place mode: click any grid point to place '{comp_key}'.")
 
@@ -658,6 +753,7 @@ class CircuitSimulatorApp(ctk.CTk):
             filepath=None,
             reset_history=False,
             history_label="Clear workspace",
+            reset_camera=False,
         )
 
     def _on_escape(self, _event: object) -> None:
@@ -668,7 +764,7 @@ class CircuitSimulatorApp(ctk.CTk):
             self.canvas.cancel_active_action()
         else:
             self.sidebar.set_active(None)
-            self.mode_selector.set("Select")
+            self._set_tool_buttons_visual("select")
             self.canvas.set_mode("select")
             self._set_status("Returned to Select mode.")
 
@@ -708,7 +804,7 @@ class CircuitSimulatorApp(ctk.CTk):
     def _on_request_probe_pick(self, role: str) -> None:
         self._close_popovers()
         self.sidebar.set_active(None)
-        self.mode_selector.set("")
+        self._set_tool_buttons_visual(None)
         if role == "ammeter":
             self.canvas.set_mode("probe_component", probe_role="ammeter")
             self._set_status(
@@ -723,7 +819,7 @@ class CircuitSimulatorApp(ctk.CTk):
 
     def _on_probe_picked(self, role: str, target_id: str) -> None:
         self.multimeter_panel.set_probe_from_canvas(role, target_id)
-        self.mode_selector.set("Select")
+        self._set_tool_buttons_visual("select")
         self.canvas.set_mode("select")
         self._set_status(f"Assigned multimeter {role} probe -> {target_id}.")
 
