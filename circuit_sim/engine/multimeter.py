@@ -1,4 +1,4 @@
-"""Virtual multimeter supporting Voltage (V), Current (A), and Resistance (Ohm)."""
+"""Virtual multimeter supporting Voltage (DC/AC RMS), Current (DC/AC RMS), and Resistance."""
 
 from collections import deque
 from dataclasses import dataclass
@@ -7,7 +7,9 @@ import math
 import numpy as np
 
 from circuit_sim.engine.dc_solver import CLOSED_BRANCH_RESISTANCE, SimulationResult
+from circuit_sim.engine.transient_solver import TransientResult
 from circuit_sim.models import (
+    ACVoltageSource,
     Circuit,
     DCVoltageSource,
     Inductor,
@@ -47,6 +49,8 @@ class Measurement:
     formatted: str
     valid: bool = True
     message: str = ""
+    average_value: float | None = None
+    peak_value: float | None = None
 
 
 class VirtualMultimeter:
@@ -58,7 +62,7 @@ class VirtualMultimeter:
         red_node: str,
         black_node: str = "GND",
     ) -> Measurement:
-        """Measure potential difference V(red_node) - V(black_node)."""
+        """Measure DC potential difference or AC True RMS differential voltage."""
         if not result.converged:
             return Measurement(
                 mode="V",
@@ -80,6 +84,36 @@ class VirtualMultimeter:
                     message=f"{probe_name} probe node '{node_id}' not found.",
                 )
 
+        # Transient / AC mode: compute True RMS, Average (DC), and Peak from waveforms.
+        if (
+            isinstance(result, TransientResult)
+            and red_node in result.node_waveforms
+            and black_node in result.node_waveforms
+        ):
+            start = result.steady_start_index
+            v_diff = (
+                result.node_waveforms[red_node][start:]
+                - result.node_waveforms[black_node][start:]
+            )
+            v_rms = float(np.sqrt(np.mean(v_diff**2)))
+            v_avg = float(np.mean(v_diff))
+            v_pk = float(np.max(np.abs(v_diff)))
+            return Measurement(
+                mode="V",
+                value=v_rms,
+                unit="V",
+                formatted=f"{format_engineering(v_rms, 'V')}rms",
+                valid=True,
+                message=(
+                    f"Vrms({red_node}-{black_node}) | "
+                    f"Avg: {format_engineering(v_avg, 'V')} | "
+                    f"Pk: {format_engineering(v_pk, 'V')}"
+                ),
+                average_value=v_avg,
+                peak_value=v_pk,
+            )
+
+        # Pure DC mode.
         voltage = result.node_voltages[red_node] - result.node_voltages[black_node]
         return Measurement(
             mode="V",
@@ -88,12 +122,14 @@ class VirtualMultimeter:
             formatted=format_engineering(voltage, "V"),
             valid=True,
             message=f"V({red_node}) - V({black_node})",
+            average_value=voltage,
+            peak_value=abs(voltage),
         )
 
     def measure_current(
         self, result: SimulationResult, component_id: str
     ) -> Measurement:
-        """Measure DC current flowing through a specific component."""
+        """Measure DC branch current or AC True RMS branch current."""
         if not result.converged:
             return Measurement(
                 mode="A",
@@ -114,14 +150,32 @@ class VirtualMultimeter:
                 message=f"Component '{component_id}' not found in simulation results.",
             )
 
-        current = result.component_readings[component_id].current
+        reading = result.component_readings[component_id]
+        if reading.is_ac:
+            return Measurement(
+                mode="A",
+                value=reading.current,
+                unit="A",
+                formatted=f"{format_engineering(reading.current, 'A')}rms",
+                valid=True,
+                message=(
+                    f"Irms({component_id}) | "
+                    f"Avg: {format_engineering(reading.average_current, 'A')} | "
+                    f"Pk: {format_engineering(reading.peak_current, 'A')}"
+                ),
+                average_value=reading.average_current,
+                peak_value=reading.peak_current,
+            )
+
         return Measurement(
             mode="A",
-            value=current,
+            value=reading.current,
             unit="A",
-            formatted=format_engineering(current, "A"),
+            formatted=format_engineering(reading.current, "A"),
             valid=True,
             message=f"I({component_id})",
+            average_value=reading.current,
+            peak_value=abs(reading.current),
         )
 
     def measure_resistance(
@@ -133,10 +187,8 @@ class VirtualMultimeter:
     ) -> Measurement:
         """Measure equivalent DC resistance between node_a and node_b.
 
-        By default, blocks measurement if a live (non-zero) DC voltage source
-        is connected to the probed sub-circuit, matching real multimeter safety.
-        Set allow_powered_thevenin=True to short ideal voltage sources and find
-        Thevenin equivalent resistance.
+        Blocks measurement if a live DC or AC voltage source is attached to the
+        probed network unless allow_powered_thevenin=True.
         """
         circuit.rebuild_nodes()
 
@@ -161,7 +213,6 @@ class VirtualMultimeter:
                 message=f"R({node_a}, {node_b})",
             )
 
-        # Build passive conducting branches (n1, n2, conductance).
         branches: list[tuple[str, str, float]] = []
         active_source_nodes: set[str] = set()
 
@@ -181,10 +232,15 @@ class VirtualMultimeter:
                 n1 = comp.get_terminal("a").node_id or ""
                 n2 = comp.get_terminal("b").node_id or ""
                 branches.append((n1, n2, 1.0 / CLOSED_BRANCH_RESISTANCE))
-            elif isinstance(comp, DCVoltageSource):
+            elif isinstance(comp, (DCVoltageSource, ACVoltageSource)):
                 p_node = comp.get_terminal("pos").node_id or ""
                 n_node = comp.get_terminal("neg").node_id or ""
-                if abs(comp.voltage) > 0 and not allow_powered_thevenin:
+                is_live = (
+                    (comp.amplitude > 0 or abs(comp.dc_offset) > 0)
+                    if isinstance(comp, ACVoltageSource)
+                    else abs(comp.voltage) > 0
+                )
+                if is_live and not allow_powered_thevenin:
                     active_source_nodes.add(p_node)
                     active_source_nodes.add(n_node)
                 else:
@@ -195,7 +251,6 @@ class VirtualMultimeter:
                     )
                     branches.append((p_node, n_node, 1.0 / r_src))
 
-        # Traverse the connected component starting from node_a using BFS.
         adjacency: dict[str, set[str]] = {}
         for n1, n2, _ in branches:
             adjacency.setdefault(n1, set()).add(n2)
@@ -219,7 +274,7 @@ class VirtualMultimeter:
                 valid=False,
                 message=(
                     "Cannot measure resistance on a powered circuit. "
-                    "Disconnect or set DC sources to 0 V first."
+                    "Disconnect or zero all DC/AC sources first."
                 ),
             )
 
@@ -233,7 +288,6 @@ class VirtualMultimeter:
                 message=f"No conducting DC path between {node_a} and {node_b}.",
             )
 
-        # Pin node_b = 0 V, inject 1 A into node_a, solve G * v = i.
         unknown_nodes = sorted(n for n in visited if n != node_b)
         node_index = {n: idx for idx, n in enumerate(unknown_nodes)}
         size = len(unknown_nodes)
@@ -254,7 +308,7 @@ class VirtualMultimeter:
                 g_mat[i, j] -= g_val
                 g_mat[j, i] -= g_val
 
-        i_vec[node_index[node_a]] = 1.0  # Inject 1 A test current.
+        i_vec[node_index[node_a]] = 1.0
         voltages = np.linalg.solve(g_mat, i_vec)
         r_eq = float(voltages[node_index[node_a]])
         if abs(r_eq) < 1e-9:

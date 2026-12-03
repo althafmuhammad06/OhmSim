@@ -1,4 +1,4 @@
-"""Public exports for the DC circuit simulation engine and virtual multimeter."""
+"""Public exports for the DC and Transient circuit simulation engines."""
 
 from circuit_sim.engine.dc_solver import (
     ComponentReading,
@@ -11,6 +11,7 @@ from circuit_sim.engine.multimeter import (
     VirtualMultimeter,
     format_engineering,
 )
+from circuit_sim.engine.transient_solver import TransientResult, TransientSolver
 
 __all__ = [
     "ComponentReading",
@@ -18,6 +19,8 @@ __all__ = [
     "DiagnosticReport",
     "Measurement",
     "SimulationResult",
+    "TransientResult",
+    "TransientSolver",
     "VirtualMultimeter",
     "format_engineering",
     "validate_circuit",
