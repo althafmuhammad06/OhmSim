@@ -15,6 +15,7 @@ from circuit_sim.engine import (
 )
 from circuit_sim.gui.canvas import CircuitCanvas
 from circuit_sim.gui.multimeter_panel import VirtualMultimeterPanel
+from circuit_sim.gui.oscilloscope import OscilloscopePanel
 from circuit_sim.gui.properties import PropertiesPanel
 from circuit_sim.gui.sidebar import ComponentSidebar
 from circuit_sim.gui.wire_color_dropdown import (
@@ -25,6 +26,7 @@ from circuit_sim.io import (
     DEMO_PRESETS,
     HistoryManager,
     get_demo_circuit,
+    get_demo_scope_nodes,
     load_circuit,
     save_circuit,
 )
@@ -45,7 +47,7 @@ TOOL_IDLE_HOVER = "#475569"
 
 
 class CircuitSimulatorApp(ctk.CTk):
-    """Top-level desktop window coordinating canvas, solvers, history, properties, and multimeter."""
+    """Top-level desktop window coordinating canvas, solvers, scope, history, and panels."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -61,6 +63,8 @@ class CircuitSimulatorApp(ctk.CTk):
         self.last_result: SimulationResult | None = None
         self.current_filepath: Path | None = None
         self.active_wire_color: str = DEFAULT_WIRE_COLOR
+        self.scope_visible: bool = False
+        self._pending_scope_auto_fit: bool = False
 
         self._update_window_title()
         self.geometry("1360x780")
@@ -81,11 +85,10 @@ class CircuitSimulatorApp(ctk.CTk):
 
         self._build_toolbar()
         self._build_sidebar()
-        self._build_canvas()
+        self._build_center_workspace()
         self._build_right_panel()
         self._build_status_bar()
 
-        # Wayland-safe in-window dropdown overlay anchored directly under the Wire split-button.
         self.wire_color_dropdown = WireColorDropdown(
             self,
             on_select_color=self._on_wire_color_chosen,
@@ -98,16 +101,16 @@ class CircuitSimulatorApp(ctk.CTk):
 
         ctk.CTkLabel(
             toolbar, text="Tool:", font=ctk.CTkFont(size=12, weight="bold")
-        ).pack(side="left", padx=(10, 5), pady=8)
+        ).pack(side="left", padx=(8, 4), pady=8)
 
         # Grouped tool strip: [ Select ] [ Wire | ▾ ] [ Delete ]
         tool_group = ctk.CTkFrame(toolbar, fg_color="#1e293b", corner_radius=7)
-        tool_group.pack(side="left", padx=(2, 6), pady=8)
+        tool_group.pack(side="left", padx=(2, 5), pady=8)
 
         self.select_tool_btn = ctk.CTkButton(
             tool_group,
             text="Select",
-            width=56,
+            width=52,
             height=28,
             corner_radius=5,
             fg_color=TOOL_ACTIVE_BG,
@@ -124,7 +127,7 @@ class CircuitSimulatorApp(ctk.CTk):
         self.wire_tool_btn = ctk.CTkButton(
             self.wire_split_frame,
             text="Wire",
-            width=48,
+            width=44,
             height=28,
             corner_radius=5,
             fg_color=TOOL_IDLE_BG,
@@ -136,7 +139,7 @@ class CircuitSimulatorApp(ctk.CTk):
         self.wire_color_btn = ctk.CTkButton(
             self.wire_split_frame,
             text="▾",
-            width=26,
+            width=24,
             height=28,
             corner_radius=5,
             fg_color=self.active_wire_color,
@@ -152,7 +155,7 @@ class CircuitSimulatorApp(ctk.CTk):
         self.delete_tool_btn = ctk.CTkButton(
             tool_group,
             text="Delete",
-            width=56,
+            width=52,
             height=28,
             corner_radius=5,
             fg_color=TOOL_IDLE_BG,
@@ -164,38 +167,38 @@ class CircuitSimulatorApp(ctk.CTk):
         ctk.CTkButton(
             toolbar,
             text="Rotate",
-            width=58,
+            width=54,
             fg_color="#334155",
             hover_color="#475569",
             command=self._on_rotate_clicked,
-        ).pack(side="left", padx=(4, 2), pady=8)
+        ).pack(side="left", padx=(3, 2), pady=8)
 
         self.undo_btn = ctk.CTkButton(
             toolbar,
             text="↶ Undo",
-            width=64,
+            width=60,
             fg_color="#334155",
             hover_color="#475569",
             state="disabled",
             command=self._on_undo,
         )
-        self.undo_btn.pack(side="left", padx=(4, 2), pady=8)
+        self.undo_btn.pack(side="left", padx=(3, 2), pady=8)
 
         self.redo_btn = ctk.CTkButton(
             toolbar,
             text="↷ Redo",
-            width=64,
+            width=60,
             fg_color="#334155",
             hover_color="#475569",
             state="disabled",
             command=self._on_redo,
         )
-        self.redo_btn.pack(side="left", padx=(2, 4), pady=8)
+        self.redo_btn.pack(side="left", padx=(2, 3), pady=8)
 
         ctk.CTkButton(
             toolbar,
             text="Clear",
-            width=50,
+            width=46,
             fg_color="#7f1d1d",
             hover_color="#991b1b",
             command=self._on_clear_clicked,
@@ -204,16 +207,16 @@ class CircuitSimulatorApp(ctk.CTk):
         ctk.CTkButton(
             toolbar,
             text="Save",
-            width=48,
+            width=44,
             fg_color="#1e293b",
             hover_color="#334155",
             command=self._on_save_clicked,
-        ).pack(side="left", padx=(6, 2), pady=8)
+        ).pack(side="left", padx=(5, 2), pady=8)
 
         ctk.CTkButton(
             toolbar,
             text="Load",
-            width=48,
+            width=44,
             fg_color="#1e293b",
             hover_color="#334155",
             command=self._on_load_clicked,
@@ -234,13 +237,25 @@ class CircuitSimulatorApp(ctk.CTk):
         self.zoom_btn = ctk.CTkButton(
             toolbar,
             text="100%",
-            width=52,
+            width=48,
             fg_color="#1e293b",
             hover_color="#334155",
             command=self._on_reset_view_clicked,
         )
-        self.zoom_btn.pack(side="left", padx=(4, 4), pady=8)
+        self.zoom_btn.pack(side="left", padx=(3, 3), pady=8)
 
+        # Collapsible Oscilloscope toggle button.
+        self.scope_btn = ctk.CTkButton(
+            toolbar,
+            text="Scope",
+            width=58,
+            fg_color="#1e293b",
+            hover_color="#334155",
+            command=self._on_toggle_scope,
+        )
+        self.scope_btn.pack(side="left", padx=(3, 4), pady=8)
+
+        # Simulation controls on the right side of the toolbar.
         self.sim_badge = ctk.CTkLabel(
             toolbar,
             text="STOPPED",
@@ -248,15 +263,15 @@ class CircuitSimulatorApp(ctk.CTk):
             fg_color="#1e293b",
             text_color="#94a3b8",
             corner_radius=6,
-            width=72,
+            width=68,
             height=26,
         )
-        self.sim_badge.pack(side="right", padx=(4, 10), pady=8)
+        self.sim_badge.pack(side="right", padx=(3, 8), pady=8)
 
         self.reset_btn = ctk.CTkButton(
             toolbar,
             text="Reset",
-            width=54,
+            width=50,
             fg_color="#334155",
             hover_color="#475569",
             command=self._on_reset_simulation,
@@ -266,7 +281,7 @@ class CircuitSimulatorApp(ctk.CTk):
         self.stop_btn = ctk.CTkButton(
             toolbar,
             text="Stop",
-            width=52,
+            width=48,
             fg_color="#b45309",
             hover_color="#d97706",
             state="disabled",
@@ -277,7 +292,7 @@ class CircuitSimulatorApp(ctk.CTk):
         self.run_btn = ctk.CTkButton(
             toolbar,
             text="▶ Run",
-            width=66,
+            width=62,
             fg_color="#15803d",
             hover_color="#16a34a",
             command=self._on_run_simulation,
@@ -290,14 +305,21 @@ class CircuitSimulatorApp(ctk.CTk):
         )
         self.sidebar.grid(row=1, column=0, sticky="nsw", padx=(8, 4), pady=8)
 
-    def _build_canvas(self) -> None:
-        canvas_container = ctk.CTkFrame(self, corner_radius=8)
-        canvas_container.grid(row=1, column=1, sticky="nsew", padx=4, pady=8)
-        canvas_container.grid_rowconfigure(0, weight=1)
-        canvas_container.grid_columnconfigure(0, weight=1)
+    def _build_center_workspace(self) -> None:
+        """Build center column containing the 2D schematic canvas and collapsible scope dock."""
+        self.center_container = ctk.CTkFrame(self, fg_color="transparent")
+        self.center_container.grid(row=1, column=1, sticky="nsew", padx=4, pady=8)
+        self.center_container.grid_rowconfigure(0, weight=1)
+        self.center_container.grid_rowconfigure(1, weight=0)
+        self.center_container.grid_columnconfigure(0, weight=1)
+
+        canvas_frame = ctk.CTkFrame(self.center_container, corner_radius=8)
+        canvas_frame.grid(row=0, column=0, sticky="nsew")
+        canvas_frame.grid_rowconfigure(0, weight=1)
+        canvas_frame.grid_columnconfigure(0, weight=1)
 
         self.canvas = CircuitCanvas(
-            canvas_container,
+            canvas_frame,
             circuit=self.circuit,
             on_selection_change=self._on_selection_change,
             on_circuit_change=self._on_circuit_modified,
@@ -309,6 +331,14 @@ class CircuitSimulatorApp(ctk.CTk):
             on_viewport_change=self._on_viewport_changed,
         )
         self.canvas.grid(row=0, column=0, sticky="nsew", padx=2, pady=2)
+
+        # Collapsible bottom 2-channel oscilloscope (hidden until toggled or AC demo loaded).
+        self.oscilloscope_panel = OscilloscopePanel(
+            self.center_container,
+            on_request_pick=self._on_request_probe_pick,
+            on_probes_changed=self._sync_probe_markers,
+            on_close=lambda: self._set_scope_visible(False),
+        )
 
     def _build_right_panel(self) -> None:
         right_panel = ctk.CTkScrollableFrame(self, width=265, corner_radius=8)
@@ -362,7 +392,7 @@ class CircuitSimulatorApp(ctk.CTk):
 
         self.status_label = ctk.CTkLabel(
             bar,
-            text="Ready — Supports DC and live Transient AC simulation (auto-selected on ▶ Run).",
+            text="Ready — Load an AC Rectifier or RC Filter from 'Load Demo...', click ▶ Run, and inspect waveforms in Scope.",
             font=ctk.CTkFont(size=11),
             text_color="#94a3b8",
         )
@@ -405,6 +435,31 @@ class CircuitSimulatorApp(ctk.CTk):
                 btn.configure(fg_color=TOOL_ACTIVE_BG, hover_color=TOOL_ACTIVE_HOVER)
             else:
                 btn.configure(fg_color=TOOL_IDLE_BG, hover_color=TOOL_IDLE_HOVER)
+
+    # ------------------------------------------------------------------
+    # Collapsible Oscilloscope Dock
+    # ------------------------------------------------------------------
+
+    def _set_scope_visible(self, visible: bool) -> None:
+        self.scope_visible = visible
+        if visible:
+            self.oscilloscope_panel.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+            self.scope_btn.configure(fg_color="#0e7490", hover_color="#0891b2")
+            self.oscilloscope_panel.refresh(
+                self.circuit,
+                self.last_result,
+                auto_fit=(self.last_result is not None and self.last_result.converged),
+            )
+        else:
+            self.oscilloscope_panel.grid_forget()
+            self.scope_btn.configure(fg_color="#1e293b", hover_color="#334155")
+        self._sync_probe_markers()
+
+    def _on_toggle_scope(self) -> None:
+        self._close_popovers()
+        self._set_scope_visible(not self.scope_visible)
+        state_word = "opened" if self.scope_visible else "collapsed"
+        self._set_status(f"Oscilloscope panel {state_word}.")
 
     # ------------------------------------------------------------------
     # Viewport & Space-Panning Handlers
@@ -546,8 +601,9 @@ class CircuitSimulatorApp(ctk.CTk):
         reset_history: bool = True,
         history_label: str = "Load circuit",
         reset_camera: bool = True,
+        scope_channels: tuple[str | None, str | None] | None = None,
     ) -> None:
-        """Replace the active circuit cleanly and synchronize GUI, history, and sim state."""
+        """Replace the active circuit cleanly and synchronize GUI, history, scope, and sim state."""
         self._close_popovers()
         self.sim_running = False
         self.last_result = None
@@ -573,6 +629,14 @@ class CircuitSimulatorApp(ctk.CTk):
         self.canvas.set_mode("select")
         self.multimeter_panel.reset_probes()
         self._update_wire_color_swatch(self.active_wire_color)
+
+        if scope_channels is not None:
+            self.oscilloscope_panel.set_channels(scope_channels[0], scope_channels[1])
+            self._pending_scope_auto_fit = True
+            self._set_scope_visible(True)
+        else:
+            self.oscilloscope_panel.reset_probes()
+            self._pending_scope_auto_fit = self._circuit_has_ac_source()
 
         if reset_history:
             self.history.reset(self.circuit, history_label)
@@ -641,14 +705,22 @@ class CircuitSimulatorApp(ctk.CTk):
         if preset_name == DEMO_PLACEHOLDER:
             return
         demo_circuit = get_demo_circuit(preset_name)
+        scope_nodes = get_demo_scope_nodes(preset_name, demo_circuit)
         self.demo_menu.set(DEMO_PLACEHOLDER)
+
+        extra_tip = (
+            " Double-click SW1 to toggle the capacitor filter!"
+            if "Rectifier" in preset_name
+            else ""
+        )
         self._load_circuit_into_workspace(
             demo_circuit,
-            status_msg=f"Loaded demo '{preset_name}'. Click ▶ Run to observe behavior.",
+            status_msg=f"Loaded demo '{preset_name}'. Click ▶ Run to simulate.{extra_tip}",
             filepath=None,
             reset_history=True,
             history_label=f"Load demo: {preset_name}",
             reset_camera=True,
+            scope_channels=scope_nodes,
         )
 
     # ------------------------------------------------------------------
@@ -722,8 +794,9 @@ class CircuitSimulatorApp(ctk.CTk):
     def _on_reset_simulation(self) -> None:
         self._on_stop_simulation()
         self.multimeter_panel.reset_probes()
+        self.oscilloscope_panel.reset_probes()
         self._refresh_panels()
-        self._set_status("Simulation state and multimeter probes reset.")
+        self._set_status("Simulation state and instrument probes reset.")
 
     # ------------------------------------------------------------------
     # Event Callbacks
@@ -838,19 +911,31 @@ class CircuitSimulatorApp(ctk.CTk):
             )
         else:
             self.canvas.set_mode("probe_node", probe_role=role)
-            label = "Red (+)" if role == "red" else "Black (-)"
+            labels = {
+                "red": "Multimeter Red (+)",
+                "black": "Multimeter Black (-)",
+                "scope_ch1": "Oscilloscope CH1 (Yellow)",
+                "scope_ch2": "Oscilloscope CH2 (Cyan)",
+            }
+            label = labels.get(role, role)
             self._set_status(
                 f"Probe Pick ({label}): click any connected pin or wire on the canvas."
             )
 
     def _on_probe_picked(self, role: str, target_id: str) -> None:
-        self.multimeter_panel.set_probe_from_canvas(role, target_id)
+        if role in ("scope_ch1", "scope_ch2"):
+            self.oscilloscope_panel.set_probe_from_canvas(role, target_id)
+        else:
+            self.multimeter_panel.set_probe_from_canvas(role, target_id)
         self._set_tool_buttons_visual("select")
         self.canvas.set_mode("select")
-        self._set_status(f"Assigned multimeter {role} probe -> {target_id}.")
+        self._set_status(f"Assigned {role} probe -> {target_id}.")
 
     def _sync_probe_markers(self) -> None:
-        self.canvas.set_probe_markers(self.multimeter_panel.get_active_probes())
+        markers = self.multimeter_panel.get_active_probes()
+        if self.scope_visible:
+            markers.update(self.oscilloscope_panel.get_active_probes())
+        self.canvas.set_probe_markers(markers)
 
     def _refresh_panels(self) -> None:
         selected = self.canvas.get_selected_component()
@@ -861,6 +946,16 @@ class CircuitSimulatorApp(ctk.CTk):
         )
         self.properties_panel.set_component(selected, reading)
         self.multimeter_panel.refresh(self.circuit, self.last_result)
+
+        auto_fit = (
+            self._pending_scope_auto_fit
+            and self.last_result is not None
+            and self.last_result.converged
+        )
+        if auto_fit:
+            self._pending_scope_auto_fit = False
+        self.oscilloscope_panel.refresh(self.circuit, self.last_result, auto_fit=auto_fit)
+
         self._sync_probe_markers()
         self._update_topology_and_diagnostics()
 

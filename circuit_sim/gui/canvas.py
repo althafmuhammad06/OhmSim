@@ -216,7 +216,7 @@ class CircuitCanvas(tk.Canvas):
         self.redraw()
 
     def set_probe_markers(self, markers: dict[str, str]) -> None:
-        """Update visual multimeter probe badges on the workspace."""
+        """Update visual multimeter and oscilloscope probe badges on the workspace."""
         self.probe_markers = dict(markers)
         self.redraw()
 
@@ -751,7 +751,7 @@ class CircuitCanvas(tk.Canvas):
 
         if node_id is None:
             self._on_status_message(
-                "Click a connected terminal pin or wire to attach the multimeter probe."
+                "Click a connected terminal pin or wire to attach the probe."
             )
             return
 
@@ -1143,3 +1143,49 @@ class CircuitCanvas(tk.Canvas):
                 fill="#ffffff",
                 font=("TkDefaultFont", 8, "bold"),
             )
+
+        # Oscilloscope CH1 (Yellow) & CH2 (Cyan) probe badges.
+        ch1_node = self.probe_markers.get("ch1_node")
+        if ch1_node:
+            anchor = self._get_node_anchor(ch1_node)
+            if anchor:
+                px, py = anchor
+                self.create_rectangle(
+                    px + 8,
+                    py + 6,
+                    px + 34,
+                    py + 20,
+                    fill="#854d0e",
+                    outline="#facc15",
+                    width=1,
+                )
+                self.create_text(
+                    px + 21,
+                    py + 13,
+                    text="CH1",
+                    fill="#fef08a",
+                    font=("TkDefaultFont", 7, "bold"),
+                )
+
+        ch2_node = self.probe_markers.get("ch2_node")
+        if ch2_node:
+            anchor = self._get_node_anchor(ch2_node)
+            if anchor:
+                px, py = anchor
+                dy = 22 if ch2_node == ch1_node else 6
+                self.create_rectangle(
+                    px + 8,
+                    py + dy,
+                    px + 34,
+                    py + dy + 14,
+                    fill="#155e75",
+                    outline="#22d3ee",
+                    width=1,
+                )
+                self.create_text(
+                    px + 21,
+                    py + dy + 7,
+                    text="CH2",
+                    fill="#cffafe",
+                    font=("TkDefaultFont", 7, "bold"),
+                )
