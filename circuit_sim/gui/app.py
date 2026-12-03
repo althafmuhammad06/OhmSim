@@ -247,8 +247,8 @@ class CircuitSimulatorApp(ctk.CTk):
         # Collapsible Oscilloscope toggle button.
         self.scope_btn = ctk.CTkButton(
             toolbar,
-            text="Scope",
-            width=58,
+            text="Oscilloscope",
+            width=100,
             fg_color="#1e293b",
             hover_color="#334155",
             command=self._on_toggle_scope,
@@ -392,7 +392,7 @@ class CircuitSimulatorApp(ctk.CTk):
 
         self.status_label = ctk.CTkLabel(
             bar,
-            text="Ready — Load an AC Rectifier or RC Filter from 'Load Demo...', click ▶ Run, and inspect waveforms in Scope.",
+            text="Ready — Load an AC Rectifier or RC Filter from 'Load Demo...', click ▶ Run, and inspect waveforms in Oscilloscope.",
             font=ctk.CTkFont(size=11),
             text_color="#94a3b8",
         )
