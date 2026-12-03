@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from circuit_sim.models import (
+    ACVoltageSource,
     Capacitor,
     Circuit,
     Component,
@@ -18,7 +19,8 @@ from circuit_sim.models import (
     Switch,
 )
 
-SCHEMA_VERSION: int = 1
+SCHEMA_VERSION: int = 2
+SUPPORTED_SCHEMA_VERSIONS: frozenset[int] = frozenset({1, 2})
 
 
 def _serialize_component(comp: Component) -> dict[str, Any]:
@@ -45,6 +47,16 @@ def _serialize_component(comp: Component) -> dict[str, Any]:
         base["properties"] = {
             "voltage": comp.voltage,
             "source_type": comp.source_type,
+            "internal_resistance": comp.internal_resistance,
+        }
+    elif isinstance(comp, ACVoltageSource):
+        base["type"] = "ac_source"
+        base["properties"] = {
+            "amplitude": comp.amplitude,
+            "frequency": comp.frequency,
+            "waveform": comp.waveform,
+            "dc_offset": comp.dc_offset,
+            "phase_deg": comp.phase_deg,
             "internal_resistance": comp.internal_resistance,
         }
     elif isinstance(comp, Ground):
@@ -110,6 +122,16 @@ def _deserialize_component(item: dict[str, Any]) -> Component:
             internal_resistance=float(props.get("internal_resistance", 0.0)),
             **common,
         )
+    if comp_type == "ac_source":
+        return ACVoltageSource(
+            amplitude=float(props.get("amplitude", 10.0)),
+            frequency=float(props.get("frequency", 50.0)),
+            waveform=str(props.get("waveform", "sine")),
+            dc_offset=float(props.get("dc_offset", 0.0)),
+            phase_deg=float(props.get("phase_deg", 0.0)),
+            internal_resistance=float(props.get("internal_resistance", 0.0)),
+            **common,
+        )
     if comp_type == "ground":
         return Ground(**common)
     if comp_type == "switch":
@@ -161,15 +183,16 @@ def circuit_to_dict(circuit: Circuit) -> dict[str, Any]:
 
 
 def circuit_from_dict(data: dict[str, Any]) -> Circuit:
-    """Build a Circuit from a parsed JSON dictionary and rebuild all electrical nodes."""
+    """Build a Circuit from a parsed JSON dictionary (supports Schema v1 and v2)."""
     if not isinstance(data, dict):
         raise ValueError("Circuit JSON root must be an object.")
 
     version = data.get("schema_version")
-    if version != SCHEMA_VERSION:
+    if version not in SUPPORTED_SCHEMA_VERSIONS:
+        supported = ", ".join(str(v) for v in sorted(SUPPORTED_SCHEMA_VERSIONS))
         raise ValueError(
             f"Unsupported circuit schema_version: {version!r} "
-            f"(expected {SCHEMA_VERSION})."
+            f"(supported versions: {supported})."
         )
 
     components_raw = data.get("components")

@@ -1,12 +1,14 @@
 """Interactive component properties editor and live simulation readout panel."""
 
 from collections.abc import Callable
+import math
 import tkinter as tk
 
 import customtkinter as ctk
 
 from circuit_sim.engine import ComponentReading, format_engineering
 from circuit_sim.models import (
+    ACVoltageSource,
     Capacitor,
     Component,
     DCVoltageSource,
@@ -34,6 +36,10 @@ INDUCTANCE_UNITS: list[tuple[str, float]] = [
     ("mH", 1e-3),
     ("H", 1.0),
 ]
+FREQUENCY_UNITS: list[tuple[str, float]] = [
+    ("Hz", 1.0),
+    ("kHz", 1e3),
+]
 
 
 def _choose_unit(value: float, units: list[tuple[str, float]]) -> tuple[float, str]:
@@ -58,6 +64,8 @@ class PropertiesPanel(ctk.CTkFrame):
         self._on_property_changed = on_property_changed
         self._component: Component | None = None
         self._reading: ComponentReading | None = None
+        self._syncing_ac_fields: bool = False
+        self._ac_hint_label: ctk.CTkLabel | None = None
 
         self._header_label = ctk.CTkLabel(
             self,
@@ -100,7 +108,6 @@ class PropertiesPanel(ctk.CTkFrame):
         )
         self._reading_label.pack(anchor="w", padx=10, pady=(0, 8))
 
-        # Active form widget references (populated per component type).
         self._entries: dict[str, ctk.CTkEntry] = {}
         self._menus: dict[str, ctk.CTkOptionMenu] = {}
 
@@ -162,6 +169,7 @@ class PropertiesPanel(ctk.CTkFrame):
             child.destroy()
         self._entries.clear()
         self._menus.clear()
+        self._ac_hint_label = None
 
     def _add_labeled_entry(
         self,
@@ -170,7 +178,7 @@ class PropertiesPanel(ctk.CTkFrame):
         initial_value: str,
         unit_options: list[str] | None = None,
         initial_unit: str | None = None,
-    ) -> None:
+    ) -> ctk.CTkEntry:
         ctk.CTkLabel(
             self._editor_frame,
             text=label_text,
@@ -197,6 +205,8 @@ class PropertiesPanel(ctk.CTkFrame):
             menu.set(initial_unit or unit_options[0])
             menu.pack(side="left", padx=(6, 0))
             self._menus[f"{key}_unit"] = menu
+
+        return entry
 
     def _add_option_menu(
         self,
@@ -297,6 +307,55 @@ class PropertiesPanel(ctk.CTkFrame):
                 sorted(DCVoltageSource.VALID_SOURCE_TYPES),
                 comp.source_type,
             )
+        elif isinstance(comp, ACVoltageSource):
+            self._add_option_menu(
+                "waveform",
+                "Waveform",
+                ["sine", "square", "sawtooth", "triangle"],
+                comp.waveform,
+                command=self._on_ac_waveform_changed,
+            )
+            peak_entry = self._add_labeled_entry(
+                "amplitude", "AC Peak (Vp)", f"{comp.amplitude:.4g}"
+            )
+            rms_entry = self._add_labeled_entry(
+                "rms_voltage", "AC RMS (Vrms)", f"{comp.rms_voltage:.4g}"
+            )
+            peak_entry.bind("<KeyRelease>", self._on_ac_peak_key_release)
+            rms_entry.bind("<KeyRelease>", self._on_ac_rms_key_release)
+
+            self._ac_hint_label = ctk.CTkLabel(
+                self._editor_frame,
+                text="",
+                font=ctk.CTkFont(size=10),
+                text_color="#94a3b8",
+                justify="left",
+                wraplength=215,
+            )
+            self._ac_hint_label.pack(anchor="w", pady=(2, 2))
+
+            freq_val, freq_unit = _choose_unit(comp.frequency, FREQUENCY_UNITS)
+            self._add_labeled_entry(
+                "frequency",
+                "Frequency",
+                f"{freq_val:g}",
+                [u for u, _ in FREQUENCY_UNITS],
+                freq_unit,
+            )
+            dc_entry = self._add_labeled_entry(
+                "dc_offset", "DC Offset (V)", f"{comp.dc_offset:g}"
+            )
+            dc_entry.bind("<KeyRelease>", lambda _e: self._refresh_ac_hint())
+            self._add_labeled_entry(
+                "phase_deg", "Phase (deg)", f"{comp.phase_deg:g}"
+            )
+            self._add_labeled_entry(
+                "internal_resistance",
+                "Internal Resistance (Ω)",
+                f"{comp.internal_resistance:g}",
+            )
+            self._refresh_ac_hint()
+
         elif isinstance(comp, LED):
             self._add_option_menu(
                 "color",
@@ -340,19 +399,100 @@ class PropertiesPanel(ctk.CTkFrame):
             command=self._apply_changes,
         ).pack(fill="x", pady=(8, 2))
 
+    # ------------------------------------------------------------------
+    # Live AC Source Peak <-> RMS Synchronization
+    # ------------------------------------------------------------------
+
+    def _set_entry_text(self, key: str, value: str) -> None:
+        entry = self._entries.get(key)
+        if entry is None:
+            return
+        entry.delete(0, tk.END)
+        entry.insert(0, value)
+
+    def _on_ac_peak_key_release(self, _event: object) -> None:
+        if self._syncing_ac_fields or "waveform" not in self._menus:
+            return
+        try:
+            vp = float(self._entries["amplitude"].get().strip())
+        except ValueError:
+            return
+        if vp < 0:
+            return
+
+        factor = ACVoltageSource.crest_factor_for(self._menus["waveform"].get())
+        self._syncing_ac_fields = True
+        try:
+            self._set_entry_text("rms_voltage", f"{vp / factor:.4g}")
+        finally:
+            self._syncing_ac_fields = False
+        self._refresh_ac_hint()
+
+    def _on_ac_rms_key_release(self, _event: object) -> None:
+        if self._syncing_ac_fields or "waveform" not in self._menus:
+            return
+        try:
+            vrms = float(self._entries["rms_voltage"].get().strip())
+        except ValueError:
+            return
+        if vrms < 0:
+            return
+
+        factor = ACVoltageSource.crest_factor_for(self._menus["waveform"].get())
+        self._syncing_ac_fields = True
+        try:
+            self._set_entry_text("amplitude", f"{vrms * factor:.4g}")
+        finally:
+            self._syncing_ac_fields = False
+        self._refresh_ac_hint()
+
+    def _on_ac_waveform_changed(self, selected_waveform: str) -> None:
+        """Hold AC Peak fixed when switching waveform and recompute AC RMS."""
+        if "amplitude" not in self._entries:
+            return
+        try:
+            vp = float(self._entries["amplitude"].get().strip())
+        except ValueError:
+            self._refresh_ac_hint()
+            return
+        if vp >= 0:
+            factor = ACVoltageSource.crest_factor_for(selected_waveform)
+            self._syncing_ac_fields = True
+            try:
+                self._set_entry_text("rms_voltage", f"{vp / factor:.4g}")
+            finally:
+                self._syncing_ac_fields = False
+        self._refresh_ac_hint()
+
+    def _refresh_ac_hint(self) -> None:
+        if self._ac_hint_label is None or "waveform" not in self._menus:
+            return
+        wf = self._menus["waveform"].get()
+        formula = ACVoltageSource.WAVEFORM_RMS_FORMULAS.get(wf, "")
+        extra = ""
+        try:
+            vrms = float(self._entries["rms_voltage"].get().strip())
+            vdc = float(self._entries["dc_offset"].get().strip())
+            if abs(vdc) > 1e-12 and vrms >= 0:
+                total_rms = math.hypot(vdc, vrms)
+                extra = f"\nTotal RMS (with DC): {total_rms:.3g} V"
+        except (KeyError, ValueError):
+            pass
+        self._ac_hint_label.configure(text=formula + extra)
+
+    # ------------------------------------------------------------------
+    # Other Preset Callbacks & Apply Logic
+    # ------------------------------------------------------------------
+
     def _on_led_color_changed(self, selected_color: str) -> None:
         if "forward_voltage" in self._entries:
             vf = LED.COLOR_PRESETS.get(selected_color, 2.0)
-            entry = self._entries["forward_voltage"]
-            entry.delete(0, tk.END)
-            entry.insert(0, f"{vf:g}")
+            self._set_entry_text("forward_voltage", f"{vf:g}")
 
     def _on_diode_preset_changed(self, selected_type: str) -> None:
         if "forward_voltage" in self._entries:
             vf = Diode.DIODE_PRESETS.get(selected_type, 0.7)
-            entry = self._entries["forward_voltage"]
-            entry.delete(0, tk.END)
-            entry.insert(0, f"{vf:g}")
+            self._set_entry_text("forward_voltage", f"{vf:g}")
 
     def _toggle_switch(self) -> None:
         if isinstance(self._component, Switch):
@@ -407,6 +547,29 @@ class PropertiesPanel(ctk.CTkFrame):
                 comp.voltage = voltage
                 comp.internal_resistance = r_int
                 comp.source_type = self._menus["source_type"].get()
+
+            elif isinstance(comp, ACVoltageSource):
+                waveform = self._menus["waveform"].get()
+                amplitude = self._parse_float("amplitude", "AC Peak")
+                if amplitude < 0:
+                    raise ValueError("AC Peak cannot be negative.")
+                raw_freq = self._parse_float("frequency", "Frequency")
+                freq_scale = dict(FREQUENCY_UNITS)[self._menus["frequency_unit"].get()]
+                frequency = raw_freq * freq_scale
+                if frequency <= 0:
+                    raise ValueError("Frequency must be greater than 0 Hz.")
+                dc_offset = self._parse_float("dc_offset", "DC Offset")
+                phase_deg = self._parse_float("phase_deg", "Phase")
+                r_int = self._parse_float("internal_resistance", "Internal resistance")
+                if r_int < 0:
+                    raise ValueError("Internal resistance cannot be negative.")
+
+                comp.waveform = waveform
+                comp.amplitude = amplitude
+                comp.frequency = frequency
+                comp.dc_offset = dc_offset
+                comp.phase_deg = phase_deg
+                comp.internal_resistance = r_int
 
             elif isinstance(comp, LED):
                 vf = self._parse_float("forward_voltage", "Forward voltage")

@@ -9,6 +9,7 @@ COMPONENT_CATALOG: list[tuple[str, list[tuple[str, str]]]] = [
         "Power & Reference",
         [
             ("dc_source", "DC Source (9 V)"),
+            ("ac_source", "AC Source (10 Vp)"),
             ("ground", "Ground (GND)"),
         ],
     ),

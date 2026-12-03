@@ -1,6 +1,7 @@
 """Electronic component models for the circuit simulator."""
 
 from abc import ABC, abstractmethod
+import math
 
 from circuit_sim.models.node import Terminal
 
@@ -128,7 +129,7 @@ class Resistor(Component):
 
 
 class Capacitor(Component):
-    """Ideal capacitor (modeled as an open circuit in DC steady-state)."""
+    """Ideal capacitor (open in DC steady-state; Backward Euler in transient)."""
 
     prefix = "C"
     component_type = "Capacitor"
@@ -155,7 +156,7 @@ class Capacitor(Component):
 
 
 class Inductor(Component):
-    """Ideal inductor (modeled as a short circuit in DC steady-state)."""
+    """Ideal inductor (short in DC steady-state; Backward Euler in transient)."""
 
     prefix = "L"
     component_type = "Inductor"
@@ -224,6 +225,136 @@ class DCVoltageSource(Component):
 
     def properties_summary(self) -> str:
         return f"V={self.voltage:g} V ({self.source_type})"
+
+
+class ACVoltageSource(Component):
+    """Periodic AC voltage source supporting sine, square, sawtooth, and triangle waves.
+
+    Stores AC peak `amplitude` (Vp) as the canonical value so switching waveform
+    shapes keeps peak voltage stable while recalculating the matching AC RMS value.
+    """
+
+    prefix = "VAC"
+    component_type = "AC Voltage Source"
+
+    # Crest factor k_p = V_peak / V_rms for each supported zero-offset waveform.
+    WAVEFORM_CREST_FACTORS: dict[str, float] = {
+        "sine": math.sqrt(2.0),
+        "square": 1.0,
+        "sawtooth": math.sqrt(3.0),
+        "triangle": math.sqrt(3.0),
+    }
+
+    WAVEFORM_RMS_FORMULAS: dict[str, str] = {
+        "sine": "Sine: Vrms = Vp / √2",
+        "square": "Square: Vrms = Vp",
+        "sawtooth": "Sawtooth: Vrms = Vp / √3",
+        "triangle": "Triangle: Vrms = Vp / √3",
+    }
+
+    def __init__(
+        self,
+        amplitude: float = 10.0,
+        frequency: float = 50.0,
+        waveform: str = "sine",
+        dc_offset: float = 0.0,
+        phase_deg: float = 0.0,
+        internal_resistance: float = 0.0,
+        component_id: str = "",
+        name: str = "",
+        grid_x: int = 0,
+        grid_y: int = 0,
+        rotation: int = 0,
+    ) -> None:
+        waveform_key = waveform.lower().strip()
+        if waveform_key not in self.WAVEFORM_CREST_FACTORS:
+            raise ValueError(
+                f"Unknown waveform '{waveform}'. "
+                f"Choose from {sorted(self.WAVEFORM_CREST_FACTORS)}."
+            )
+        if amplitude < 0:
+            raise ValueError(
+                f"AC peak amplitude cannot be negative, got {amplitude} V."
+            )
+        if frequency <= 0:
+            raise ValueError(f"Frequency must be positive, got {frequency} Hz.")
+        if internal_resistance < 0:
+            raise ValueError(
+                f"Internal resistance cannot be negative, got {internal_resistance} Ohm."
+            )
+
+        super().__init__(component_id, name, grid_x, grid_y, rotation)
+        self.amplitude: float = float(amplitude)
+        self.frequency: float = float(frequency)
+        self.waveform: str = waveform_key
+        self.dc_offset: float = float(dc_offset)
+        self.phase_deg: float = float(phase_deg)
+        self.internal_resistance: float = float(internal_resistance)
+
+    def _terminal_names(self) -> tuple[str, ...]:
+        return ("pos", "neg")
+
+    @classmethod
+    def crest_factor_for(cls, waveform: str) -> float:
+        """Return V_peak / V_rms for the given waveform name."""
+        key = waveform.lower().strip()
+        if key not in cls.WAVEFORM_CREST_FACTORS:
+            raise ValueError(
+                f"Unknown waveform '{waveform}'. "
+                f"Choose from {sorted(cls.WAVEFORM_CREST_FACTORS)}."
+            )
+        return cls.WAVEFORM_CREST_FACTORS[key]
+
+    @property
+    def rms_voltage(self) -> float:
+        """Return AC RMS voltage (excluding DC offset) for the current waveform."""
+        return self.amplitude / self.crest_factor_for(self.waveform)
+
+    @rms_voltage.setter
+    def rms_voltage(self, rms_val: float) -> None:
+        """Set AC peak amplitude from a desired AC RMS voltage."""
+        if rms_val < 0:
+            raise ValueError(f"AC RMS voltage cannot be negative, got {rms_val} V.")
+        self.amplitude = float(rms_val) * self.crest_factor_for(self.waveform)
+
+    @property
+    def total_rms_voltage(self) -> float:
+        """Return total RMS voltage including DC offset: sqrt(Vdc^2 + Vac_rms^2)."""
+        return math.hypot(self.dc_offset, self.rms_voltage)
+
+    def voltage_at(self, time_s: float) -> float:
+        """Evaluate instantaneous output voltage v(t) at time `time_s` (seconds)."""
+        cycle = (self.frequency * time_s + self.phase_deg / 360.0) % 1.0
+
+        if self.waveform == "sine":
+            ac_val = self.amplitude * math.sin(2.0 * math.pi * cycle)
+        elif self.waveform == "square":
+            ac_val = self.amplitude if cycle < 0.5 else -self.amplitude
+        elif self.waveform == "sawtooth":
+            # Linear ramp from -Vp to +Vp across one full cycle.
+            ac_val = self.amplitude * (2.0 * cycle - 1.0)
+        else:
+            # Triangle wave starting at 0, peaking at +Vp (0.25) and -Vp (0.75).
+            if cycle < 0.25:
+                ac_val = self.amplitude * (4.0 * cycle)
+            elif cycle < 0.75:
+                ac_val = self.amplitude * (2.0 - 4.0 * cycle)
+            else:
+                ac_val = self.amplitude * (4.0 * cycle - 4.0)
+
+        return self.dc_offset + ac_val
+
+    def properties_summary(self) -> str:
+        parts = [
+            f"{self.waveform}",
+            f"Vp={self.amplitude:g} V ({self.rms_voltage:.2f} Vrms)",
+            f"f={self.frequency:g} Hz",
+        ]
+        if abs(self.dc_offset) > 1e-12:
+            parts.append(f"DC={self.dc_offset:g} V")
+        if abs(self.phase_deg) > 1e-12:
+            parts.append(f"φ={self.phase_deg:g}°")
+        return ", ".join(parts)
 
 
 class Ground(Component):

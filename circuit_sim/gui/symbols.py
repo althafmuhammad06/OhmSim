@@ -4,6 +4,7 @@ import tkinter as tk
 
 from circuit_sim.gui.viewport import BASE_GRID_SIZE, DEFAULT_VIEWPORT, Viewport
 from circuit_sim.models import (
+    ACVoltageSource,
     Capacitor,
     Component,
     DCVoltageSource,
@@ -54,7 +55,7 @@ def get_terminal_local_offsets(component: Component) -> dict[str, tuple[float, f
     """Return unrotated (dx, dy) offsets in grid units for each component terminal."""
     if isinstance(component, Ground):
         return {"gnd": (0.0, -1.0)}
-    if isinstance(component, DCVoltageSource):
+    if isinstance(component, (DCVoltageSource, ACVoltageSource)):
         return {"pos": (-2.0, 0.0), "neg": (2.0, 0.0)}
     if isinstance(component, Diode):  # Covers both Diode and LED.
         return {"anode": (-2.0, 0.0), "cathode": (2.0, 0.0)}
@@ -171,6 +172,10 @@ def _short_value_label(component: Component) -> str:
         return f"{ind * 1e6:g} µH"
     if isinstance(component, DCVoltageSource):
         return f"{component.voltage:g} V"
+    if isinstance(component, ACVoltageSource):
+        freq = component.frequency
+        freq_str = f"{freq / 1e3:g}kHz" if freq >= 1e3 else f"{freq:g}Hz"
+        return f"{component.amplitude:g}Vp · {freq_str}"
     if isinstance(component, Switch):
         return "CLOSED" if component.is_closed else "OPEN"
     if isinstance(component, LED):
@@ -230,6 +235,8 @@ def draw_component(
         _draw_inductor(canvas, component, stroke, vp)
     elif isinstance(component, DCVoltageSource):
         _draw_dc_source(canvas, component, stroke, vp)
+    elif isinstance(component, ACVoltageSource):
+        _draw_ac_source(canvas, component, stroke, vp)
     elif isinstance(component, Ground):
         _draw_ground(canvas, component, stroke, vp)
     elif isinstance(component, Switch):
@@ -296,14 +303,14 @@ def draw_component(
     else:
         canvas.create_text(
             cx,
-            cy - 26 * zoom,
+            cy - 28 * zoom,
             text=component.component_id,
             fill=COLOR_LABEL,
             font=_scaled_font(9, vp, bold=True),
         )
         canvas.create_text(
             cx,
-            cy + 26 * zoom,
+            cy + 28 * zoom,
             text=value_text,
             fill=COLOR_SUBLABEL,
             font=_scaled_font(8, vp),
@@ -371,8 +378,92 @@ def _draw_dc_source(
 
     px, py = _to_canvas(comp, -0.75, -0.45, vp)
     nx, ny = _to_canvas(comp, 0.75, -0.45, vp)
-    canvas.create_text(px, py, text="+", fill="#f87171", font=_scaled_font(10, vp, bold=True))
-    canvas.create_text(nx, ny, text="-", fill="#60a5fa", font=_scaled_font(11, vp, bold=True))
+    canvas.create_text(
+        px, py, text="+", fill="#f87171", font=_scaled_font(10, vp, bold=True)
+    )
+    canvas.create_text(
+        nx, ny, text="-", fill="#60a5fa", font=_scaled_font(11, vp, bold=True)
+    )
+
+
+def _draw_ac_source(
+    canvas: tk.Canvas, comp: ACVoltageSource, color: str, vp: Viewport
+) -> None:
+    """Circular AC voltage source displaying a mini waveform glyph inside."""
+    _draw_polyline(canvas, comp, [(-2.0, 0.0), (-0.68, 0.0)], color, vp, width=2.0)
+    _draw_polyline(canvas, comp, [(0.68, 0.0), (2.0, 0.0)], color, vp, width=2.0)
+
+    cx, cy = vp.world_to_screen(comp.grid_x, comp.grid_y)
+    radius = 0.68 * vp.effective_grid_size
+    canvas.create_oval(
+        cx - radius,
+        cy - radius,
+        cx + radius,
+        cy + radius,
+        fill="#1e293b",
+        outline=color,
+        width=_scaled_width(2.0, vp),
+    )
+
+    # Polarity markers '+' near pos terminal and '-' near neg terminal.
+    px, py = _to_canvas(comp, -1.05, -0.42, vp)
+    nx, ny = _to_canvas(comp, 1.05, -0.42, vp)
+    canvas.create_text(
+        px, py, text="+", fill="#f87171", font=_scaled_font(9, vp, bold=True)
+    )
+    canvas.create_text(
+        nx, ny, text="-", fill="#60a5fa", font=_scaled_font(10, vp, bold=True)
+    )
+
+    # Draw the upright mini waveform glyph centered inside the circle.
+    glyph_scale = radius * 0.58
+    if comp.waveform == "square":
+        rel_pts = [
+            (-1.0, 0.0),
+            (-1.0, -0.65),
+            (0.0, -0.65),
+            (0.0, 0.65),
+            (1.0, 0.65),
+            (1.0, 0.0),
+        ]
+    elif comp.waveform == "sawtooth":
+        rel_pts = [
+            (-1.0, 0.55),
+            (0.0, -0.6),
+            (0.0, 0.55),
+            (1.0, -0.6),
+        ]
+    elif comp.waveform == "triangle":
+        rel_pts = [
+            (-1.0, 0.0),
+            (-0.5, -0.65),
+            (0.5, 0.65),
+            (1.0, 0.0),
+        ]
+    else:
+        # Smooth sine wave approximation.
+        rel_pts = [
+            (-1.0, 0.0),
+            (-0.75, -0.52),
+            (-0.5, -0.7),
+            (-0.25, -0.52),
+            (0.0, 0.0),
+            (0.25, 0.52),
+            (0.5, 0.7),
+            (0.75, 0.52),
+            (1.0, 0.0),
+        ]
+
+    coords: list[float] = []
+    for gx, gy in rel_pts:
+        coords.extend((cx + gx * glyph_scale, cy + gy * glyph_scale))
+    canvas.create_line(
+        *coords,
+        fill="#38bdf8",
+        width=_scaled_width(2.0, vp),
+        capstyle=tk.ROUND,
+        joinstyle=tk.ROUND,
+    )
 
 
 def _draw_ground(
@@ -401,9 +492,13 @@ def _draw_switch(
         )
 
     if comp.is_closed:
-        _draw_polyline(canvas, comp, [(-0.75, 0.0), (0.75, 0.0)], "#22c55e", vp, width=3.0)
+        _draw_polyline(
+            canvas, comp, [(-0.75, 0.0), (0.75, 0.0)], "#22c55e", vp, width=3.0
+        )
     else:
-        _draw_polyline(canvas, comp, [(-0.75, 0.0), (0.65, -0.58)], color, vp, width=2.0)
+        _draw_polyline(
+            canvas, comp, [(-0.75, 0.0), (0.65, -0.58)], color, vp, width=2.0
+        )
 
 
 def _draw_diode(
@@ -459,5 +554,9 @@ def _draw_led(
     _draw_polyline(canvas, comp, [(0.45, -0.52), (0.45, 0.52)], color, vp, width=3.0)
 
     arrow_color = led_tint if is_lit else COLOR_SUBLABEL
-    _draw_polyline(canvas, comp, [(0.05, -0.55), (0.45, -0.95)], arrow_color, vp, width=2.0)
-    _draw_polyline(canvas, comp, [(0.42, -0.55), (0.82, -0.95)], arrow_color, vp, width=2.0)
+    _draw_polyline(
+        canvas, comp, [(0.05, -0.55), (0.45, -0.95)], arrow_color, vp, width=2.0
+    )
+    _draw_polyline(
+        canvas, comp, [(0.42, -0.55), (0.82, -0.95)], arrow_color, vp, width=2.0
+    )

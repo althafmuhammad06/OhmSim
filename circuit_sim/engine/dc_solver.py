@@ -7,6 +7,7 @@ import numpy as np
 
 from circuit_sim.engine.diagnostics import validate_circuit
 from circuit_sim.models import (
+    ACVoltageSource,
     Capacitor,
     Circuit,
     Component,
@@ -32,6 +33,13 @@ SHORT_CIRCUIT_CURRENT_A: float = 100.0
 VOLTAGE_TOL: float = 1e-6
 CURRENT_TOL: float = 1e-9
 ACTIVE_CURRENT_THRESHOLD: float = 1e-7
+
+
+def _source_dc_value(source: DCVoltageSource | ACVoltageSource) -> float:
+    """Return the DC operating-point voltage of a DC or AC voltage source."""
+    if isinstance(source, ACVoltageSource):
+        return source.dc_offset
+    return source.voltage
 
 
 @dataclass
@@ -65,6 +73,7 @@ class DCSolver:
         - Capacitors act as open circuits in DC steady state.
         - Inductors act as low-resistance shorts (1 mOhm) in DC steady state.
         - Switches act as open circuits (OPEN) or 1 mOhm shorts (CLOSED).
+        - AC sources evaluate at their DC offset during DC operating-point analysis.
         - Diodes and LEDs use an iterative piecewise-linear threshold model
           (Vf in series with on_resistance when conducting; open when blocking).
     """
@@ -85,6 +94,18 @@ class DCSolver:
             )
 
         warnings = list(report.warnings)
+
+        ac_sources = [
+            comp.component_id
+            for comp in circuit.components.values()
+            if isinstance(comp, ACVoltageSource) and self._is_connected(comp)
+        ]
+        if ac_sources:
+            names = ", ".join(sorted(ac_sources))
+            warnings.append(
+                f"AC source(s) ({names}) present: DC solver evaluates DC offset only "
+                f"(time-varying transient analysis arrives in Milestone 6b)."
+            )
 
         # Collect connected diode/LED components that need ON/OFF state iteration.
         diodes = [
@@ -135,12 +156,10 @@ class DCSolver:
                 is_on = diode_states[diode.component_id]
 
                 if is_on:
-                    # Conducting diode must have non-negative forward current.
                     i_diode = (v_drop - diode.forward_voltage) / diode.on_resistance
                     if i_diode < -CURRENT_TOL:
                         inconsistent.append(diode.component_id)
                 else:
-                    # Blocking diode must stay below its forward turn-on threshold.
                     if v_drop > diode.forward_voltage + VOLTAGE_TOL:
                         inconsistent.append(diode.component_id)
 
@@ -148,14 +167,12 @@ class DCSolver:
                 converged = True
                 break
 
-            # Flip inconsistent diodes; if that revisits a previous state, flip only one.
             candidate = dict(diode_states)
             for comp_id in inconsistent:
                 candidate[comp_id] = not candidate[comp_id]
 
             candidate_tuple = tuple(candidate[d.component_id] for d in diodes)
             if candidate_tuple in seen_state_tuples:
-                # Single-diode damping breaks symmetric flip cycles.
                 first_id = inconsistent[0]
                 diode_states[first_id] = not diode_states[first_id]
             else:
@@ -211,7 +228,7 @@ class DCSolver:
                 add_edge(comp.get_terminal("a").node_id, comp.get_terminal("b").node_id)
             elif isinstance(comp, Switch) and comp.is_closed:
                 add_edge(comp.get_terminal("a").node_id, comp.get_terminal("b").node_id)
-            elif isinstance(comp, DCVoltageSource):
+            elif isinstance(comp, (DCVoltageSource, ACVoltageSource)):
                 add_edge(
                     comp.get_terminal("pos").node_id, comp.get_terminal("neg").node_id
                 )
@@ -245,7 +262,7 @@ class DCSolver:
         ideal_sources = [
             comp
             for comp in circuit.components.values()
-            if isinstance(comp, DCVoltageSource)
+            if isinstance(comp, (DCVoltageSource, ACVoltageSource))
             and comp.internal_resistance == 0.0
             and self._is_connected(comp)
         ]
@@ -292,19 +309,20 @@ class DCSolver:
                     comp.get_terminal("b").node_id,
                     1.0 / CLOSED_BRANCH_RESISTANCE,
                 )
-            elif isinstance(comp, DCVoltageSource) and comp.internal_resistance > 0.0:
-                # Norton equivalent: conductance G_int in parallel with current V / R_int.
+            elif (
+                isinstance(comp, (DCVoltageSource, ACVoltageSource))
+                and comp.internal_resistance > 0.0
+            ):
                 p_node = comp.get_terminal("pos").node_id
                 n_node = comp.get_terminal("neg").node_id
                 g_int = 1.0 / comp.internal_resistance
-                i_norton = comp.voltage * g_int
+                i_norton = _source_dc_value(comp) * g_int
                 stamp_conductance(p_node, n_node, g_int)
                 if p_node in node_index:
                     b_vec[node_index[p_node]] += i_norton
                 if n_node in node_index:
                     b_vec[node_index[n_node]] -= i_norton
             elif isinstance(comp, Diode) and diode_states.get(comp.component_id, False):
-                # Piecewise-linear ON model: Vf in series with on_resistance.
                 a_node = comp.get_terminal("anode").node_id
                 c_node = comp.get_terminal("cathode").node_id
                 g_on = 1.0 / comp.on_resistance
@@ -327,7 +345,7 @@ class DCSolver:
                 n_idx = node_index[n_node]
                 a_mat[n_idx, row] += 1.0
                 a_mat[row, n_idx] -= 1.0
-            b_vec[row] += source.voltage
+            b_vec[row] += _source_dc_value(source)
 
         # Anchor floating nodes (isolated by open switches, capacitors, or off diodes).
         grounded_nodes = self._find_grounded_nodes(circuit, diode_states)
@@ -413,15 +431,16 @@ class DCSolver:
                     current = 0.0
                     state = "OPEN"
 
-            elif isinstance(comp, DCVoltageSource):
+            elif isinstance(comp, (DCVoltageSource, ACVoltageSource)):
                 v_pos = node_voltages[comp.get_terminal("pos").node_id or "GND"]
                 v_neg = node_voltages[comp.get_terminal("neg").node_id or "GND"]
                 v_drop = v_pos - v_neg
+                dc_val = _source_dc_value(comp)
                 if comp.internal_resistance == 0.0:
                     current = source_currents.get(comp_id, 0.0)
                 else:
-                    current = (comp.voltage - v_drop) / comp.internal_resistance
-                state = "ACTIVE"
+                    current = (dc_val - v_drop) / comp.internal_resistance
+                state = "DC_OFFSET" if isinstance(comp, ACVoltageSource) else "ACTIVE"
 
             elif isinstance(comp, LED):
                 v_a = node_voltages[comp.get_terminal("anode").node_id or "GND"]

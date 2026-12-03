@@ -20,6 +20,7 @@ from circuit_sim.gui.symbols import (
 )
 from circuit_sim.gui.viewport import Viewport
 from circuit_sim.models import (
+    ACVoltageSource,
     Capacitor,
     Circuit,
     Component,
@@ -44,9 +45,13 @@ ZOOM_STEP_FACTOR: float = 1.12
 
 
 def create_default_component(comp_key: str, grid_x: int, grid_y: int) -> Component:
-    """Factory creating a Milestone 1 component with sensible defaults."""
+    """Factory creating a supported component with sensible defaults."""
     if comp_key == "dc_source":
         return DCVoltageSource(voltage=9.0, grid_x=grid_x, grid_y=grid_y)
+    if comp_key == "ac_source":
+        return ACVoltageSource(
+            amplitude=10.0, frequency=50.0, waveform="sine", grid_x=grid_x, grid_y=grid_y
+        )
     if comp_key == "ground":
         return Ground(grid_x=grid_x, grid_y=grid_y)
     if comp_key == "resistor":
@@ -838,7 +843,6 @@ class CircuitCanvas(tk.Canvas):
         min_gx, max_gx, min_gy, max_gy = self.viewport.visible_grid_bounds(
             float(width), float(height)
         )
-        # Skip every other dot only if zoomed far out so rendering stays fast and crisp.
         stride = 2 if self.viewport.effective_grid_size < 16.0 else 1
         start_gx = min_gx - (min_gx % stride)
         start_gy = min_gy - (min_gy % stride)

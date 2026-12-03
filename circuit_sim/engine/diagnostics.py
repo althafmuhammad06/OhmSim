@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass, field
 
-from circuit_sim.models import Circuit, DCVoltageSource, Ground
+from circuit_sim.models import ACVoltageSource, Circuit, DCVoltageSource, Ground
 
 
 @dataclass
@@ -58,9 +58,24 @@ def validate_circuit(circuit: Circuit) -> DiagnosticReport:
                     f"terminals connected to node '{pos_node}'."
                 )
 
+        elif isinstance(comp, ACVoltageSource):
+            has_source = True
+            pos_node = comp.get_terminal("pos").node_id
+            neg_node = comp.get_terminal("neg").node_id
+            if (
+                pos_node is not None
+                and pos_node == neg_node
+                and (comp.amplitude > 0 or abs(comp.dc_offset) > 0)
+                and comp.internal_resistance == 0.0
+            ):
+                report.errors.append(
+                    f"Short circuit: AC source '{comp.component_id}' has both "
+                    f"terminals connected to node '{pos_node}'."
+                )
+
     if not has_source:
         report.warnings.append(
-            "No DC voltage source found. All node voltages and currents will be 0."
+            "No voltage source found. All node voltages and currents will be 0."
         )
 
     unconnected = circuit.get_unconnected_terminals()

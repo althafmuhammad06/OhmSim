@@ -2,6 +2,7 @@
 
 from circuit_sim.models.circuit import Circuit
 from circuit_sim.models.components import (
+    ACVoltageSource,
     Capacitor,
     Component,
     DCVoltageSource,
@@ -15,6 +16,7 @@ from circuit_sim.models.components import (
 from circuit_sim.models.node import DEFAULT_WIRE_COLOR, Node, Terminal, Wire
 
 __all__ = [
+    "ACVoltageSource",
     "Capacitor",
     "Circuit",
     "Component",
