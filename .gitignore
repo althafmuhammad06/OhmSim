@@ -12,3 +12,8 @@ __pycache__/
 .vscode/
 .idea/
 .DS_Store
+
+#added by althaf
+build/
+dist/
+*.spec
