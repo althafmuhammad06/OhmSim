@@ -4,7 +4,7 @@ from collections.abc import Callable
 import math
 import tkinter as tk
 
-from circuit_sim.engine import SimulationResult, format_engineering
+from circuit_sim.engine import SimulationResult, TransientResult, format_engineering
 from circuit_sim.gui.grid import (
     SnapTarget,
     build_orthogonal_route,
@@ -29,6 +29,7 @@ from circuit_sim.models import (
     Diode,
     Ground,
     Inductor,
+    Lamp,
     LED,
     Resistor,
     Switch,
@@ -56,6 +57,8 @@ def create_default_component(comp_key: str, grid_x: int, grid_y: int) -> Compone
         return Ground(grid_x=grid_x, grid_y=grid_y)
     if comp_key == "resistor":
         return Resistor(resistance=1000.0, grid_x=grid_x, grid_y=grid_y)
+    if comp_key == "lamp":
+        return Lamp(rated_voltage=10.0, rated_power=1.0, grid_x=grid_x, grid_y=grid_y)
     if comp_key == "capacitor":
         return Capacitor(capacitance=1e-6, grid_x=grid_x, grid_y=grid_y)
     if comp_key == "inductor":
@@ -1036,6 +1039,9 @@ class CircuitCanvas(tk.Canvas):
         if self.sim_result is None or not self.sim_result.converged:
             return
 
+        is_transient = isinstance(self.sim_result, TransientResult)
+        suffix = "rms" if is_transient else ""
+
         for node_id, voltage in self.sim_result.node_voltages.items():
             if node_id == "GND":
                 continue
@@ -1043,7 +1049,7 @@ class CircuitCanvas(tk.Canvas):
             if anchor is None:
                 continue
             px, py = anchor
-            tag_text = f"{node_id}: {format_engineering(voltage, 'V')}"
+            tag_text = f"{node_id}: {format_engineering(voltage, 'V')}{suffix}"
             self.create_rectangle(
                 px - 2,
                 py - 22,
@@ -1069,6 +1075,15 @@ class CircuitCanvas(tk.Canvas):
                     cx,
                     cy - 42 * self.viewport.zoom,
                     text="OVERCURRENT!",
+                    fill="#ef4444",
+                    font=("TkDefaultFont", 8, "bold"),
+                )
+            elif isinstance(comp, Lamp) and comp.state == "OVERLOAD":
+                cx, cy = self.viewport.world_to_screen(comp.grid_x, comp.grid_y)
+                self.create_text(
+                    cx,
+                    cy - 42 * self.viewport.zoom,
+                    text="OVERLOAD!",
                     fill="#ef4444",
                     font=("TkDefaultFont", 8, "bold"),
                 )

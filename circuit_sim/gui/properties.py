@@ -15,6 +15,7 @@ from circuit_sim.models import (
     Diode,
     Ground,
     Inductor,
+    Lamp,
     LED,
     Resistor,
     Switch,
@@ -66,6 +67,7 @@ class PropertiesPanel(ctk.CTkFrame):
         self._reading: ComponentReading | None = None
         self._syncing_ac_fields: bool = False
         self._ac_hint_label: ctk.CTkLabel | None = None
+        self._lamp_hint_label: ctk.CTkLabel | None = None
 
         self._header_label = ctk.CTkLabel(
             self,
@@ -84,7 +86,6 @@ class PropertiesPanel(ctk.CTkFrame):
         )
         self._meta_label.pack(anchor="w", padx=10, pady=(0, 6))
 
-        # Container rebuilt dynamically for the selected component type.
         self._editor_frame = ctk.CTkFrame(self, fg_color="transparent")
         self._editor_frame.pack(fill="x", padx=10, pady=(0, 4))
 
@@ -151,18 +152,38 @@ class PropertiesPanel(ctk.CTkFrame):
             self._reading_label.configure(text="")
             return
 
-        v_str = format_engineering(reading.voltage_drop, "V")
-        i_str = format_engineering(reading.current, "A")
-        p_str = format_engineering(reading.power, "W")
-        self._reading_label.configure(
-            text=(
-                f"Live Readout:\n"
-                f"  V_drop : {v_str}\n"
-                f"  Current: {i_str}\n"
-                f"  Power  : {p_str}\n"
-                f"  State  : {reading.state}"
+        if reading.is_ac:
+            v_rms = format_engineering(reading.voltage_drop, "V")
+            v_avg = format_engineering(reading.average_voltage, "V")
+            v_pk = format_engineering(reading.peak_voltage, "V")
+            i_rms = format_engineering(reading.current, "A")
+            i_avg = format_engineering(reading.average_current, "A")
+            p_avg = format_engineering(reading.power, "W")
+            self._reading_label.configure(
+                text=(
+                    f"Live AC Readout:\n"
+                    f"  V_rms  : {v_rms}\n"
+                    f"  V_avg  : {v_avg}\n"
+                    f"  V_peak : {v_pk}\n"
+                    f"  I_rms  : {i_rms}\n"
+                    f"  I_avg  : {i_avg}\n"
+                    f"  P_avg  : {p_avg}\n"
+                    f"  State  : {reading.state}"
+                )
             )
-        )
+        else:
+            v_str = format_engineering(reading.voltage_drop, "V")
+            i_str = format_engineering(reading.current, "A")
+            p_str = format_engineering(reading.power, "W")
+            self._reading_label.configure(
+                text=(
+                    f"Live Readout:\n"
+                    f"  V_drop : {v_str}\n"
+                    f"  Current: {i_str}\n"
+                    f"  Power  : {p_str}\n"
+                    f"  State  : {reading.state}"
+                )
+            )
 
     def _clear_editor_widgets(self) -> None:
         for child in self._editor_frame.winfo_children():
@@ -170,6 +191,7 @@ class PropertiesPanel(ctk.CTkFrame):
         self._entries.clear()
         self._menus.clear()
         self._ac_hint_label = None
+        self._lamp_hint_label = None
 
     def _add_labeled_entry(
         self,
@@ -267,7 +289,27 @@ class PropertiesPanel(ctk.CTkFrame):
             ).pack(anchor="w", pady=(2, 2))
             return
 
-        if isinstance(comp, Resistor):
+        if isinstance(comp, Lamp):
+            v_entry = self._add_labeled_entry(
+                "rated_voltage", "Rated Voltage (V)", f"{comp.rated_voltage:g}"
+            )
+            p_entry = self._add_labeled_entry(
+                "rated_power", "Rated Power (W)", f"{comp.rated_power:g}"
+            )
+            v_entry.bind("<KeyRelease>", lambda _e: self._refresh_lamp_hint())
+            p_entry.bind("<KeyRelease>", lambda _e: self._refresh_lamp_hint())
+            self._lamp_hint_label = ctk.CTkLabel(
+                self._editor_frame,
+                text="",
+                font=ctk.CTkFont(size=10),
+                text_color="#94a3b8",
+                justify="left",
+                wraplength=215,
+            )
+            self._lamp_hint_label.pack(anchor="w", pady=(2, 2))
+            self._refresh_lamp_hint()
+
+        elif isinstance(comp, Resistor):
             val, unit = _choose_unit(comp.resistance, RESISTANCE_UNITS)
             self._add_labeled_entry(
                 "resistance",
@@ -280,7 +322,7 @@ class PropertiesPanel(ctk.CTkFrame):
             val, unit = _choose_unit(comp.capacitance, CAPACITANCE_UNITS)
             self._add_labeled_entry(
                 "capacitance",
-                "Capacitance (DC Open)",
+                "Capacitance",
                 f"{val:g}",
                 [u for u, _ in CAPACITANCE_UNITS],
                 unit,
@@ -289,7 +331,7 @@ class PropertiesPanel(ctk.CTkFrame):
             val, unit = _choose_unit(comp.inductance, INDUCTANCE_UNITS)
             self._add_labeled_entry(
                 "inductance",
-                "Inductance (DC Short)",
+                "Inductance",
                 f"{val:g}",
                 [u for u, _ in INDUCTANCE_UNITS],
                 unit,
@@ -400,7 +442,7 @@ class PropertiesPanel(ctk.CTkFrame):
         ).pack(fill="x", pady=(8, 2))
 
     # ------------------------------------------------------------------
-    # Live AC Source Peak <-> RMS Synchronization
+    # Live AC Source & Lamp Hints
     # ------------------------------------------------------------------
 
     def _set_entry_text(self, key: str, value: str) -> None:
@@ -409,6 +451,22 @@ class PropertiesPanel(ctk.CTkFrame):
             return
         entry.delete(0, tk.END)
         entry.insert(0, value)
+
+    def _refresh_lamp_hint(self) -> None:
+        if self._lamp_hint_label is None:
+            return
+        try:
+            v = float(self._entries["rated_voltage"].get().strip())
+            p = float(self._entries["rated_power"].get().strip())
+            if v > 0 and p > 0:
+                r = (v**2) / p
+                self._lamp_hint_label.configure(
+                    text=f"Filament R = V² / P = {format_engineering(r, 'Ω')}"
+                )
+                return
+        except (KeyError, ValueError):
+            pass
+        self._lamp_hint_label.configure(text="Filament R = V² / P")
 
     def _on_ac_peak_key_release(self, _event: object) -> None:
         if self._syncing_ac_fields or "waveform" not in self._menus:
@@ -512,7 +570,12 @@ class PropertiesPanel(ctk.CTkFrame):
             return
 
         try:
-            if isinstance(comp, Resistor):
+            if isinstance(comp, Lamp):
+                rated_v = self._parse_float("rated_voltage", "Rated voltage")
+                rated_p = self._parse_float("rated_power", "Rated power")
+                comp.update_ratings(rated_v, rated_p)
+
+            elif isinstance(comp, Resistor):
                 raw_val = self._parse_float("resistance", "Resistance")
                 unit_label = self._menus["resistance_unit"].get()
                 scale = dict(RESISTANCE_UNITS)[unit_label]

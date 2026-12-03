@@ -11,6 +11,7 @@ from circuit_sim.models import (
     Diode,
     Ground,
     Inductor,
+    Lamp,
     LED,
     Resistor,
     Switch,
@@ -59,7 +60,7 @@ def get_terminal_local_offsets(component: Component) -> dict[str, tuple[float, f
         return {"pos": (-2.0, 0.0), "neg": (2.0, 0.0)}
     if isinstance(component, Diode):  # Covers both Diode and LED.
         return {"anode": (-2.0, 0.0), "cathode": (2.0, 0.0)}
-    # Resistor, Capacitor, Inductor, Switch share standard ("a", "b") pins.
+    # Resistor, Lamp, Capacitor, Inductor, Switch share standard ("a", "b") pins.
     return {"a": (-2.0, 0.0), "b": (2.0, 0.0)}
 
 
@@ -149,6 +150,8 @@ def _draw_polygon(
 
 def _short_value_label(component: Component) -> str:
     """Return a compact schematic annotation shown beside the component."""
+    if isinstance(component, Lamp):
+        return f"{component.rated_voltage:g}V · {component.rated_power:g}W"
     if isinstance(component, Resistor):
         r = component.resistance
         if r >= 1e6:
@@ -226,8 +229,10 @@ def draw_component(
                 width=1,
             )
 
-    # Dispatch schematic drawing (check LED before Diode since LED inherits Diode).
-    if isinstance(component, Resistor):
+    # Dispatch schematic drawing (check subclasses Lamp and LED before base classes).
+    if isinstance(component, Lamp):
+        _draw_lamp(canvas, component, stroke, vp)
+    elif isinstance(component, Resistor):
         _draw_resistor(canvas, component, stroke, vp)
     elif isinstance(component, Capacitor):
         _draw_capacitor(canvas, component, stroke, vp)
@@ -336,6 +341,91 @@ def _draw_resistor(
     _draw_polyline(canvas, comp, points, color, vp, width=2.0)
 
 
+def _draw_lamp(
+    canvas: tk.Canvas, comp: Lamp, color: str, vp: Viewport
+) -> None:
+    """Standard circle-with-X incandescent lamp symbol with state-based warm glow."""
+    _draw_polyline(canvas, comp, [(-2.0, 0.0), (-0.65, 0.0)], color, vp, width=2.0)
+    _draw_polyline(canvas, comp, [(0.65, 0.0), (2.0, 0.0)], color, vp, width=2.0)
+
+    cx, cy = vp.world_to_screen(comp.grid_x, comp.grid_y)
+    radius = 0.65 * vp.effective_grid_size
+
+    state = comp.state
+    if state == "OVERLOAD":
+        bulb_fill = "#fef08a"
+        filament_color = "#dc2626"
+        halo_r = radius * 1.45
+        canvas.create_oval(
+            cx - halo_r,
+            cy - halo_r,
+            cx + halo_r,
+            cy + halo_r,
+            outline="#ef4444",
+            width=_scaled_width(2.0, vp),
+            dash=(3, 2),
+        )
+    elif state == "LIT":
+        bulb_fill = "#facc15"
+        filament_color = "#713f12"
+        halo_scale = min(1.5, 1.25 + 0.2 * min(comp.brightness, 1.2))
+        halo_r = radius * halo_scale
+        canvas.create_oval(
+            cx - halo_r,
+            cy - halo_r,
+            cx + halo_r,
+            cy + halo_r,
+            outline="#fde047",
+            width=_scaled_width(2.0, vp),
+        )
+    elif state == "DIM":
+        bulb_fill = "#78350f"
+        filament_color = "#fbbf24"
+        halo_r = radius * 1.22
+        canvas.create_oval(
+            cx - halo_r,
+            cy - halo_r,
+            cx + halo_r,
+            cy + halo_r,
+            outline="#d97706",
+            width=_scaled_width(1.5, vp),
+        )
+    else:
+        bulb_fill = "#1e293b"
+        filament_color = color
+
+    canvas.create_oval(
+        cx - radius,
+        cy - radius,
+        cx + radius,
+        cy + radius,
+        fill=bulb_fill,
+        outline=color,
+        width=_scaled_width(2.0, vp),
+    )
+
+    # Crossed filament X inside the glass envelope.
+    diag = radius * 0.66
+    canvas.create_line(
+        cx - diag,
+        cy - diag,
+        cx + diag,
+        cy + diag,
+        fill=filament_color,
+        width=_scaled_width(2.0, vp),
+        capstyle=tk.ROUND,
+    )
+    canvas.create_line(
+        cx - diag,
+        cy + diag,
+        cx + diag,
+        cy - diag,
+        fill=filament_color,
+        width=_scaled_width(2.0, vp),
+        capstyle=tk.ROUND,
+    )
+
+
 def _draw_capacitor(
     canvas: tk.Canvas, comp: Capacitor, color: str, vp: Viewport
 ) -> None:
@@ -405,7 +495,6 @@ def _draw_ac_source(
         width=_scaled_width(2.0, vp),
     )
 
-    # Polarity markers '+' near pos terminal and '-' near neg terminal.
     px, py = _to_canvas(comp, -1.05, -0.42, vp)
     nx, ny = _to_canvas(comp, 1.05, -0.42, vp)
     canvas.create_text(
@@ -415,7 +504,6 @@ def _draw_ac_source(
         nx, ny, text="-", fill="#60a5fa", font=_scaled_font(10, vp, bold=True)
     )
 
-    # Draw the upright mini waveform glyph centered inside the circle.
     glyph_scale = radius * 0.58
     if comp.waveform == "square":
         rel_pts = [
@@ -441,7 +529,6 @@ def _draw_ac_source(
             (1.0, 0.0),
         ]
     else:
-        # Smooth sine wave approximation.
         rel_pts = [
             (-1.0, 0.0),
             (-0.75, -0.52),

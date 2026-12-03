@@ -22,6 +22,7 @@ from circuit_sim.models import (
     Diode,
     Ground,
     Inductor,
+    Lamp,
     LED,
     Resistor,
     Switch,
@@ -47,14 +48,7 @@ class TransientResult(SimulationResult):
 
 
 class TransientSolver:
-    """Backward Euler time-stepping MNA solver for AC, rectifier, and RC/RL circuits.
-
-    - Capacitors use Backward Euler: G_eq = C / dt, I_eq = G_eq * v_prev.
-    - Inductors use Backward Euler: G_eq = dt / L, I_eq = -i_prev.
-    - Diodes and LEDs use warm-started piecewise-linear iteration per time step.
-    - Steady-state RMS, Average (DC), and Peak metrics are computed over the final
-      complete AC period (or final 25% of the window for DC-only transients).
-    """
+    """Backward Euler time-stepping MNA solver for AC, rectifier, and RC/RL circuits."""
 
     def __init__(self, max_step_iterations: int = 30) -> None:
         self.max_step_iterations: int = max_step_iterations
@@ -79,7 +73,6 @@ class TransientSolver:
             period_slow = 1.0 / f_min
 
             if duration is None and num_steps is None:
-                # Choose an exact integer number of steps per slow cycle for exact RMS.
                 desired_per_cycle = max(100, int(math.ceil(40.0 * (f_max / f_min))))
                 steps_per_cycle = max(
                     40, min(desired_per_cycle, MAX_TRANSIENT_STEPS // max(cycles, 1))
@@ -111,11 +104,8 @@ class TransientSolver:
                 steady_start = 0
             return times, dt, steady_start
 
-        # No AC sources (e.g., DC RC/RL step response).
         resolved_duration = float(duration) if duration is not None else 0.05
-        total_steps = (
-            max(10, int(num_steps)) if num_steps is not None else 500
-        )
+        total_steps = max(10, int(num_steps)) if num_steps is not None else 500
         dt = resolved_duration / total_steps
         times = np.linspace(0.0, resolved_duration, total_steps + 1)
         steady_start = int(len(times) * 0.75)
@@ -151,7 +141,6 @@ class TransientSolver:
         )
         num_points = len(times)
 
-        # Pre-allocate waveform buffers for all nodes and components.
         node_ids = sorted(circuit.nodes.keys())
         node_waveforms: dict[str, np.ndarray] = {
             nid: np.zeros(num_points, dtype=float) for nid in node_ids
@@ -180,7 +169,6 @@ class TransientSolver:
             and is_component_connected(comp)
         ]
 
-        # Zero-state initial energy storage (capacitors uncharged, inductors zero current).
         cap_v_prev: dict[str, float] = {c.component_id: 0.0 for c in connected_caps}
         ind_i_prev: dict[str, float] = {ind.component_id: 0.0 for ind in connected_inds}
 
@@ -238,7 +226,6 @@ class TransientSolver:
             for nid in node_ids:
                 node_waveforms[nid][step_idx] = node_v.get(nid, 0.0)
 
-            # Update instantaneous component voltages, currents, and reactive states.
             for cid, comp in circuit.components.items():
                 if isinstance(comp, Ground) or not is_component_connected(comp):
                     continue
@@ -247,6 +234,7 @@ class TransientSolver:
                 curr = 0.0
 
                 if isinstance(comp, Resistor):
+                    # Covers both Resistor and Lamp (subclass of Resistor).
                     v_drop = (
                         node_v[comp.get_terminal("a").node_id or "GND"]
                         - node_v[comp.get_terminal("b").node_id or "GND"]
@@ -303,7 +291,6 @@ class TransientSolver:
                 comp_v_waves[cid][step_idx] = v_drop
                 comp_i_waves[cid][step_idx] = curr
 
-        # Compute steady-state RMS, Average, Peak, and average real power summaries.
         node_rms: dict[str, float] = {}
         node_avg: dict[str, float] = {}
         for nid, wave in node_waveforms.items():
@@ -378,7 +365,22 @@ class TransientSolver:
 
             state = "ACTIVE" if i_rms > ACTIVE_CURRENT_THRESHOLD else "IDLE"
 
-            if isinstance(comp, Switch):
+            if isinstance(comp, Lamp):
+                ratio = max(0.0, p_avg) / comp.rated_power
+                comp.brightness = ratio
+                if ratio > 1.5:
+                    state = "OVERLOAD"
+                    warnings.append(
+                        f"Overload on {cid}: {p_avg:.2f} W exceeds "
+                        f"rated {comp.rated_power:g} W ({comp.rated_voltage:g} V)."
+                    )
+                elif ratio >= 0.35:
+                    state = "LIT"
+                elif ratio >= 0.05:
+                    state = "DIM"
+                else:
+                    state = "OFF"
+            elif isinstance(comp, Switch):
                 state = "CLOSED" if comp.is_closed else "OPEN"
             elif isinstance(comp, ACVoltageSource):
                 state = "AC_ACTIVE"

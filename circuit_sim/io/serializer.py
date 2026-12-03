@@ -14,6 +14,7 @@ from circuit_sim.models import (
     Diode,
     Ground,
     Inductor,
+    Lamp,
     LED,
     Resistor,
     Switch,
@@ -33,7 +34,14 @@ def _serialize_component(comp: Component) -> dict[str, Any]:
         "rotation": comp.rotation,
     }
 
-    if isinstance(comp, Resistor):
+    if isinstance(comp, Lamp):
+        # Check Lamp before Resistor because Lamp subclasses Resistor.
+        base["type"] = "lamp"
+        base["properties"] = {
+            "rated_voltage": comp.rated_voltage,
+            "rated_power": comp.rated_power,
+        }
+    elif isinstance(comp, Resistor):
         base["type"] = "resistor"
         base["properties"] = {"resistance": comp.resistance}
     elif isinstance(comp, Capacitor):
@@ -109,6 +117,12 @@ def _deserialize_component(item: dict[str, Any]) -> Component:
         "rotation": rotation,
     }
 
+    if comp_type == "lamp":
+        return Lamp(
+            rated_voltage=float(props.get("rated_voltage", 10.0)),
+            rated_power=float(props.get("rated_power", 1.0)),
+            **common,
+        )
     if comp_type == "resistor":
         return Resistor(resistance=float(props["resistance"]), **common)
     if comp_type == "capacitor":

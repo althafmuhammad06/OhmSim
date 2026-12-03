@@ -22,6 +22,12 @@ COMPONENT_CATALOG: list[tuple[str, list[tuple[str, str]]]] = [
         ],
     ),
     (
+        "Loads",
+        [
+            ("lamp", "Incandescent Lamp"),
+        ],
+    ),
+    (
         "Control",
         [
             ("switch", "Switch (SPST)"),

@@ -6,7 +6,13 @@ from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 
-from circuit_sim.engine import DCSolver, SimulationResult
+from circuit_sim.engine import (
+    DCSolver,
+    SimulationResult,
+    TransientResult,
+    TransientSolver,
+    format_engineering,
+)
 from circuit_sim.gui.canvas import CircuitCanvas
 from circuit_sim.gui.multimeter_panel import VirtualMultimeterPanel
 from circuit_sim.gui.properties import PropertiesPanel
@@ -22,7 +28,14 @@ from circuit_sim.io import (
     load_circuit,
     save_circuit,
 )
-from circuit_sim.models import Circuit, Component, DEFAULT_WIRE_COLOR, Switch, Wire
+from circuit_sim.models import (
+    ACVoltageSource,
+    Circuit,
+    Component,
+    DEFAULT_WIRE_COLOR,
+    Switch,
+    Wire,
+)
 
 DEMO_PLACEHOLDER = "Load Demo..."
 TOOL_ACTIVE_BG = "#2563eb"
@@ -32,7 +45,7 @@ TOOL_IDLE_HOVER = "#475569"
 
 
 class CircuitSimulatorApp(ctk.CTk):
-    """Top-level desktop window coordinating canvas, solver, history, properties, and multimeter."""
+    """Top-level desktop window coordinating canvas, solvers, history, properties, and multimeter."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -43,6 +56,7 @@ class CircuitSimulatorApp(ctk.CTk):
         self.circuit = Circuit("Workspace Circuit")
         self.history = HistoryManager(self.circuit)
         self.solver = DCSolver()
+        self.transient_solver = TransientSolver()
         self.sim_running: bool = False
         self.last_result: SimulationResult | None = None
         self.current_filepath: Path | None = None
@@ -102,7 +116,6 @@ class CircuitSimulatorApp(ctk.CTk):
         )
         self.select_tool_btn.pack(side="left", padx=(3, 2), pady=3)
 
-        # Split-button pairing Wire mode and its colour dropdown directly together.
         self.wire_split_frame = ctk.CTkFrame(
             tool_group, fg_color="transparent", corner_radius=5
         )
@@ -157,7 +170,6 @@ class CircuitSimulatorApp(ctk.CTk):
             command=self._on_rotate_clicked,
         ).pack(side="left", padx=(4, 2), pady=8)
 
-        # Undo / Redo controls.
         self.undo_btn = ctk.CTkButton(
             toolbar,
             text="↶ Undo",
@@ -189,7 +201,6 @@ class CircuitSimulatorApp(ctk.CTk):
             command=self._on_clear_clicked,
         ).pack(side="left", padx=2, pady=8)
 
-        # File & educational demo controls.
         ctk.CTkButton(
             toolbar,
             text="Save",
@@ -220,7 +231,6 @@ class CircuitSimulatorApp(ctk.CTk):
         self.demo_menu.set(DEMO_PLACEHOLDER)
         self.demo_menu.pack(side="left", padx=(4, 4), pady=8)
 
-        # Zoom readout & Reset View button (click or Ctrl+0 to reset to 100%).
         self.zoom_btn = ctk.CTkButton(
             toolbar,
             text="100%",
@@ -231,7 +241,6 @@ class CircuitSimulatorApp(ctk.CTk):
         )
         self.zoom_btn.pack(side="left", padx=(4, 4), pady=8)
 
-        # Simulation controls on the right side of the toolbar.
         self.sim_badge = ctk.CTkLabel(
             toolbar,
             text="STOPPED",
@@ -353,7 +362,7 @@ class CircuitSimulatorApp(ctk.CTk):
 
         self.status_label = ctk.CTkLabel(
             bar,
-            text="Ready — Scroll to zoom, Middle-drag or Space+drag to pan, click 100% (or Ctrl+0) to reset view.",
+            text="Ready — Supports DC and live Transient AC simulation (auto-selected on ▶ Run).",
             font=ctk.CTkFont(size=11),
             text_color="#94a3b8",
         )
@@ -430,7 +439,6 @@ class CircuitSimulatorApp(ctk.CTk):
         self.wire_color_dropdown.set_selected_color(hex_color)
 
     def _on_wire_color_btn_clicked(self) -> None:
-        # Anchor directly under the [Wire | ▾] split-button container.
         self.wire_color_dropdown.toggle_below(self.wire_split_frame, self)
 
     def _on_wire_color_chosen(self, color_name: str, hex_code: str) -> None:
@@ -438,12 +446,10 @@ class CircuitSimulatorApp(ctk.CTk):
         self._update_wire_color_swatch(hex_code)
         self.canvas.set_active_wire_color(hex_code)
 
-        # If an existing wire is selected in Select mode, recolour it directly.
         if self.canvas.get_selected_wire() is not None:
             self.canvas.recolor_selected_wire(hex_code, color_name)
             return
 
-        # Otherwise, arm Wire mode so the user can draw immediately in that colour.
         self.sidebar.set_active(None)
         self._set_tool_buttons_visual("wire")
         self.canvas.set_mode("wire")
@@ -474,7 +480,7 @@ class CircuitSimulatorApp(ctk.CTk):
         )
 
     def _apply_restored_circuit(self, restored: Circuit, status_msg: str) -> None:
-        """Swap in an undone/redone circuit while preserving camera, selection, and sim consistency."""
+        """Swap in an undone/redone circuit while preserving camera, selection, and sim state."""
         self._close_popovers()
         prev_selected_comp = self.canvas.selected_component_id
         prev_selected_wire = self.canvas.selected_wire_id
@@ -646,24 +652,44 @@ class CircuitSimulatorApp(ctk.CTk):
         )
 
     # ------------------------------------------------------------------
-    # Simulation Execution
+    # Simulation Execution (Auto-Dispatches DC vs. Transient AC)
     # ------------------------------------------------------------------
 
+    def _circuit_has_ac_source(self) -> bool:
+        """Return True if the circuit contains at least one ACVoltageSource."""
+        return any(
+            isinstance(comp, ACVoltageSource)
+            for comp in self.circuit.components.values()
+        )
+
     def _run_solver(self) -> None:
-        result = self.solver.solve(self.circuit)
+        if self._circuit_has_ac_source():
+            result: SimulationResult = self.transient_solver.solve(self.circuit)
+        else:
+            result = self.solver.solve(self.circuit)
+
         self.last_result = result
 
         if result.converged:
             self.canvas.set_simulation_result(result)
-            self.sim_badge.configure(
-                text="RUNNING", fg_color="#14532d", text_color="#4ade80"
-            )
             warn_note = (
                 f" | {len(result.warnings)} warning(s)" if result.warnings else ""
             )
-            self._set_status(
-                f"Simulation converged in {result.iterations} iteration(s){warn_note}."
-            )
+            if isinstance(result, TransientResult):
+                self.sim_badge.configure(
+                    text="AC RUN", fg_color="#0c4a6e", text_color="#38bdf8"
+                )
+                dt_str = format_engineering(result.dt, "s")
+                self._set_status(
+                    f"Transient AC solved ({len(result.times) - 1} steps, Δt={dt_str}){warn_note}."
+                )
+            else:
+                self.sim_badge.configure(
+                    text="RUNNING", fg_color="#14532d", text_color="#4ade80"
+                )
+                self._set_status(
+                    f"DC simulation converged in {result.iterations} iteration(s){warn_note}."
+                )
         else:
             self.canvas.set_simulation_result(None)
             self.sim_badge.configure(

@@ -20,6 +20,7 @@ from circuit_sim.models import (
     Diode,
     Ground,
     Inductor,
+    Lamp,
     LED,
     Resistor,
     Switch,
@@ -63,17 +64,7 @@ class SimulationResult:
 
 
 class DCSolver:
-    """Pure-Python DC steady-state solver using Modified Nodal Analysis (MNA).
-
-    Educational modeling notes:
-        - Resistors obey ideal Ohm's law (V = I * R).
-        - Capacitors act as open circuits in DC steady state.
-        - Inductors act as low-resistance shorts (1 mOhm) in DC steady state.
-        - Switches act as open circuits (OPEN) or 1 mOhm shorts (CLOSED).
-        - AC sources evaluate at their DC offset during DC operating-point analysis.
-        - Diodes and LEDs use an iterative piecewise-linear threshold model
-          (Vf in series with on_resistance when conducting; open when blocking).
-    """
+    """Pure-Python DC steady-state solver using Modified Nodal Analysis (MNA)."""
 
     def __init__(self, max_iterations: int = 50) -> None:
         self.max_iterations: int = max_iterations
@@ -182,7 +173,28 @@ class DCSolver:
             current = 0.0
             state = "IDLE"
 
-            if isinstance(comp, Resistor):
+            if isinstance(comp, Lamp):
+                v_a = node_voltages[comp.get_terminal("a").node_id or "GND"]
+                v_b = node_voltages[comp.get_terminal("b").node_id or "GND"]
+                v_drop = v_a - v_b
+                current = v_drop / comp.resistance
+                power_val = abs(v_drop * current)
+                ratio = power_val / comp.rated_power
+                comp.brightness = ratio
+                if ratio > 1.5:
+                    state = "OVERLOAD"
+                    warnings.append(
+                        f"Overload on {comp_id}: {power_val:.2f} W exceeds "
+                        f"rated {comp.rated_power:g} W ({comp.rated_voltage:g} V)."
+                    )
+                elif ratio >= 0.35:
+                    state = "LIT"
+                elif ratio >= 0.05:
+                    state = "DIM"
+                else:
+                    state = "OFF"
+
+            elif isinstance(comp, Resistor):
                 v_a = node_voltages[comp.get_terminal("a").node_id or "GND"]
                 v_b = node_voltages[comp.get_terminal("b").node_id or "GND"]
                 v_drop = v_a - v_b

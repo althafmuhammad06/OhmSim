@@ -97,7 +97,7 @@ class Component(ABC):
 
 
 # ---------------------------------------------------------------------------
-# Passive Electronic Components
+# Passive & Load Electronic Components
 # ---------------------------------------------------------------------------
 
 
@@ -126,6 +126,69 @@ class Resistor(Component):
 
     def properties_summary(self) -> str:
         return f"R={self.resistance:g} Ohm"
+
+
+class Lamp(Resistor):
+    """Non-polarized incandescent lamp modeled as a linear filament resistance R = V^2 / P.
+
+    Glows on both DC and AC circuits based on average dissipated real power
+    relative to `rated_power`.
+    """
+
+    prefix = "LP"
+    component_type = "Incandescent Lamp"
+
+    def __init__(
+        self,
+        rated_voltage: float = 10.0,
+        rated_power: float = 1.0,
+        component_id: str = "",
+        name: str = "",
+        grid_x: int = 0,
+        grid_y: int = 0,
+        rotation: int = 0,
+    ) -> None:
+        if rated_voltage <= 0:
+            raise ValueError(
+                f"Rated voltage must be positive, got {rated_voltage} V."
+            )
+        if rated_power <= 0:
+            raise ValueError(f"Rated power must be positive, got {rated_power} W.")
+
+        filament_r = (float(rated_voltage) ** 2) / float(rated_power)
+        super().__init__(
+            resistance=filament_r,
+            component_id=component_id,
+            name=name,
+            grid_x=grid_x,
+            grid_y=grid_y,
+            rotation=rotation,
+        )
+        self.rated_voltage: float = float(rated_voltage)
+        self.rated_power: float = float(rated_power)
+        self.brightness: float = 0.0  # Ratio of actual average power to rated power.
+
+    def update_ratings(self, rated_voltage: float, rated_power: float) -> None:
+        """Update voltage/power ratings and recalculate filament resistance R = V^2 / P."""
+        if rated_voltage <= 0:
+            raise ValueError(
+                f"Rated voltage must be positive, got {rated_voltage} V."
+            )
+        if rated_power <= 0:
+            raise ValueError(f"Rated power must be positive, got {rated_power} W.")
+        self.rated_voltage = float(rated_voltage)
+        self.rated_power = float(rated_power)
+        self.resistance = (self.rated_voltage**2) / self.rated_power
+
+    def reset_simulation_state(self) -> None:
+        super().reset_simulation_state()
+        self.brightness = 0.0
+
+    def properties_summary(self) -> str:
+        return (
+            f"{self.rated_voltage:g} V, {self.rated_power:g} W "
+            f"(R={self.resistance:g} Ohm)"
+        )
 
 
 class Capacitor(Component):
@@ -237,7 +300,6 @@ class ACVoltageSource(Component):
     prefix = "VAC"
     component_type = "AC Voltage Source"
 
-    # Crest factor k_p = V_peak / V_rms for each supported zero-offset waveform.
     WAVEFORM_CREST_FACTORS: dict[str, float] = {
         "sine": math.sqrt(2.0),
         "square": 1.0,
@@ -331,10 +393,8 @@ class ACVoltageSource(Component):
         elif self.waveform == "square":
             ac_val = self.amplitude if cycle < 0.5 else -self.amplitude
         elif self.waveform == "sawtooth":
-            # Linear ramp from -Vp to +Vp across one full cycle.
             ac_val = self.amplitude * (2.0 * cycle - 1.0)
         else:
-            # Triangle wave starting at 0, peaking at +Vp (0.25) and -Vp (0.75).
             if cycle < 0.25:
                 ac_val = self.amplitude * (4.0 * cycle)
             elif cycle < 0.75:
