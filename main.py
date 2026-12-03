@@ -1,5 +1,5 @@
 
-"""Top-level entry point for CircuitLab — 2D DC Circuit Simulator."""
+"""Top-level entry point for OhmSim — 2D DC Circuit Simulator."""
 
 from circuit_sim.gui.app import main
 

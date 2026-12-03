@@ -77,7 +77,7 @@ class CircuitSimulatorApp(ctk.CTk):
         self._update_history_buttons()
 
     def _update_window_title(self) -> None:
-        self.title(f"CircuitLab — {self.circuit.name}")
+        self.title(f"OhmSim — {self.circuit.name}")
 
     def _build_layout(self) -> None:
         self.grid_rowconfigure(1, weight=1)
